@@ -264,13 +264,19 @@ class Browser:
 
 
 def click_text(t, text, selector="button,a", timeout=15):
-    """Click the last visible element whose trimmed text matches exactly."""
+    """Click the last visible element whose trimmed text is one of `text` (str or sequence).
+
+    The web vault renders in the browser language, so every label is passed with its English
+    and Portuguese spelling: a runner whose Chrome ignores the locale override still works.
+    """
+    labels = [text] if isinstance(text, str) else list(text)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        r = t.js("""(() => {const bs=[...document.querySelectorAll(%s)]
-            .filter(e=>e.innerText.trim()===%s && e.offsetWidth && !e.disabled);
+        r = t.js("""(() => {const labels=%s;
+          const bs=[...document.querySelectorAll(%s)]
+            .filter(e=>e.offsetWidth && !e.disabled && labels.includes(e.innerText.trim()));
           if(!bs.length) return 'none'; bs[bs.length-1].click(); return 'ok';})()"""
-                 % (json.dumps(selector), json.dumps(text)))
+                 % (json.dumps(labels), json.dumps(selector)))
         if r == "ok":
             return True
         time.sleep(0.5)
@@ -295,7 +301,8 @@ def fill_last_empty_field(t, value):
       el.dispatchEvent(new Event('blur',{bubbles:true})); return el.value;})()""" % json.dumps(value))
 
 
-def dismiss_overlays(t, texts=("Adicionar mais tarde", "Pular", "Ir para o aplicativo web", "Close")):
+def dismiss_overlays(t, texts=("Adicionar mais tarde", "Add later", "Pular", "Skip",
+                                "Ir para o aplicativo web", "Go to web app", "Close", "Fechar")):
     for text in texts:
         for _ in range(2):
             if click_text(t, text, "button,a", timeout=2):
@@ -314,14 +321,14 @@ def seed_via_webvault(base, email, org, item, fields):
         webvault = m.group(1) if m else None
 
         if not t.js("!!document.querySelector('#register-start_form_input_email')"):
-            click_text(t, "Criar conta", "a,button")
+            click_text(t, ("Criar conta", "Create account"), "a,button")
             time.sleep(2)
         if not t.js("!!document.querySelector('#register-start_form_input_email')"):
             raise RuntimeError("signup form not found (web vault layout changed?)")
 
         fill(t, "#register-start_form_input_email", email)
         fill(t, "#register-start_form_input_name", "Compat Lab")
-        click_text(t, "Continuar")
+        click_text(t, ("Continuar", "Continue"))
         for _ in range(10):
             if "finish-signup" in (t.js("location.href") or ""):
                 break
@@ -346,7 +353,7 @@ def seed_via_webvault(base, email, org, item, fields):
         t.js("""(() => {const c=document.querySelector('#input-password-form_check-for-breaches');
           if(c&&c.checked) c.click(); return 1;})()""")
         time.sleep(1)
-        click_text(t, "Criar conta")
+        click_text(t, ("Criar conta", "Create account"))
         time.sleep(6)
 
         dismiss_overlays(t)
@@ -354,7 +361,7 @@ def seed_via_webvault(base, email, org, item, fields):
         # organization
         t.goto(f"{base}/#/vault", wait=4)
         dismiss_overlays(t)
-        if not click_text(t, "Nova organização", "a,button", timeout=6):
+        if not click_text(t, ("Nova organização", "New organization"), "a,button", timeout=6):
             # sidebar may be collapsed: go straight to the route
             t.goto(f"{base}/#/create-organization", wait=4)
         time.sleep(4)
@@ -376,11 +383,12 @@ def seed_via_webvault(base, email, org, item, fields):
 
         for _ in range(30):
             disabled = t.js("""(() => {const b=[...document.querySelectorAll('button')]
-                .find(e=>e.innerText.trim()==='Enviar' && e.offsetWidth); return b ? b.disabled : null;})()""")
+                .find(e=>['Enviar','Submit'].includes(e.innerText.trim()) && e.offsetWidth);
+                return b ? b.disabled : null;})()""")
             if disabled is False:
                 break
             time.sleep(0.5)
-        click_text(t, "Enviar")
+        click_text(t, ("Enviar", "Submit"))
 
         deadline = time.time() + 40
         while time.time() < deadline and "organizations/" not in (t.js("location.href") or ""):
@@ -390,10 +398,10 @@ def seed_via_webvault(base, email, org, item, fields):
                                + " | " + (t.js("document.body.innerText") or "")[:300].replace("\n", " "))
 
         # item: new UI uses "Adicionar" (Add), older uses "Criar" (Create)
-        if not click_text(t, "Adicionar", "button") and not click_text(t, "Criar", "button,a"):
+        if not click_text(t, ("Adicionar", "Add"), "button") and not click_text(t, ("Criar", "Create"), "button,a"):
             raise RuntimeError("add-item button not found")
         time.sleep(2)
-        if not click_text(t, "Credencial", "button,[role=menuitem]"):
+        if not click_text(t, ("Credencial", "Login"), "button,[role=menuitem]"):
             raise RuntimeError("'Credencial' menu entry not found")
         time.sleep(4)
         if not t.js("!!document.querySelector('#bit-form-field-7')"):
@@ -401,17 +409,17 @@ def seed_via_webvault(base, email, org, item, fields):
 
         fill(t, "#bit-form-field-7", item)
         for label, value in fields:
-            if not click_text(t, "Adicionar campo", "button,a"):
+            if not click_text(t, ("Adicionar campo", "Add field"), "button,a"):
                 raise RuntimeError("'Adicionar campo' not found")
             time.sleep(1.5)
             fill(t, "#fieldLabel", label)
             time.sleep(1)
-            click_text(t, "Adicionar")
+            click_text(t, ("Adicionar", "Add"))
             time.sleep(1.5)
             if fill_last_empty_field(t, value) == "missing":
                 raise RuntimeError(f"field value input not found for {label}")
             time.sleep(1)
-        if not click_text(t, "Salvar"):
+        if not click_text(t, ("Salvar", "Save")):
             raise RuntimeError("save button not found")
         time.sleep(6)
 
