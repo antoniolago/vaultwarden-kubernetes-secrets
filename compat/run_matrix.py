@@ -870,12 +870,11 @@ def main():
             print(f"no Vaultwarden release >= {args.min_version} on Docker Hub", file=sys.stderr)
             sys.exit(2)
         pair = (vw, latest_vks)
-        key = cell_key(*pair)
-        if args.recheck or key not in state["cells"] or key in state["errors"]:
-            run_batch([pair])
+        # Always run the gate cell: the cache is history, not proof about today's releases.
+        run_batch([pair])
         write_report(state, [], gate=pair)
-        rec = state["cells"].get(key)
-        ok = bool(rec and rec["ok"]) and key not in state["errors"]
+        rec = state["cells"].get(cell_key(*pair))
+        ok = bool(rec and rec["ok"]) and cell_key(*pair) not in state["errors"]
         print(f"gate: Vaultwarden {vw} × VKS {latest_vks} ({latest_image}) → "
               f"{'OK' if ok else 'FALHA'} · report: {REPORT}")
         sys.exit(0 if ok else 1)
