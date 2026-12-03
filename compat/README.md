@@ -54,8 +54,9 @@ release the run finishes in seconds.
 ## Scheduling
 
 CI (recommended): `.github/workflows/vks-compat.yml` — Monday 06:00 UTC, `workflow_dispatch`
-for specific versions, kind cluster for the dry-run, state committed back, and the job fails
-when a version tested in that run breaks the VKS.
+for specific versions, kind cluster for the dry-run, verdicts kept in the Actions cache and the
+run artifact (the workflow only has `contents: read`: nothing is ever committed to the repo),
+and the job fails when a version tested in that run breaks the VKS.
 
 Local alternative (systemd user timer). Replace `<checkout>` with the path where this
 repository lives on your machine (`%h` expands to your home directory):

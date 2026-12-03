@@ -22,8 +22,10 @@ on:
         required: false
         default: "3"
 
+# Results never touch the repository: this workflow only reads it. The verdicts live in the
+# run artifact and in the Actions cache, which is what keeps the next run from re-testing.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: vks-vw-compat
@@ -38,6 +40,34 @@ jobs:
         working-directory: compat
     steps:
       - uses: actions/checkout@v4
+
+      - name: Restore previous verdicts (workflow cache, not the repository)
+        uses: actions/cache/restore@v4
+        with:
+          path: compat/work/previous-state/state.json
+          key: vks-compat-state-${{ github.run_id }}
+          restore-keys: |
+            vks-compat-state-
+
+      - name: Merge previous verdicts into the committed baseline
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          baseline = pathlib.Path("compat/state.json")
+          cached = pathlib.Path("compat/work/previous-state/state.json")
+          state = json.loads(baseline.read_text())
+          state.setdefault("tested", {})
+          state.setdefault("errors", {})
+          if cached.exists():
+              old = json.loads(cached.read_text())
+              state["tested"].update(old.get("tested", {}))
+              state["errors"].update(old.get("errors", {}))
+          for version in state["tested"]:
+              state["errors"].pop(version, None)
+          baseline.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+          print(f"state: {len(state['tested'])} tested, {len(state['errors'])} errors")
+          PY
 
       - name: Test Kubernetes (kind)
         uses: helm/kind-action@v1.10.0
@@ -86,17 +116,12 @@ jobs:
             compat/work/log-*.txt
           if-no-files-found: ignore
 
-      - name: Persist state (so only new versions are tested next time)
+      - name: Keep the verdicts for the next run (cache)
         if: always()
-        working-directory: .
-        run: |
-          if ! git diff --quiet -- compat/state.json; then
-            git config user.name "compat-bot"
-            git config user.email "compat-bot@users.noreply.github.com"
-            git add compat/state.json
-            git commit -m "chore(compat): resultados $(date -u +%Y-%m-%d)"
-            git push
-          fi
+        uses: actions/cache/save@v4
+        with:
+          path: compat/state.json
+          key: vks-compat-state-${{ github.run_id }}
 
       - name: Fail when a version tested in this run breaks the VKS
         if: steps.matrix.outcome == 'failure'
