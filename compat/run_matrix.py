@@ -336,7 +336,11 @@ def seed_via_webvault(base, email, org, item, fields):
             time.sleep(3)
 
         if "finish-signup" not in (t.js("location.href") or ""):
-            raise RuntimeError(f"unexpected signup step: {t.js('location.href')}")
+            buttons = t.js("JSON.stringify([...document.querySelectorAll('button,a')]"
+                           ".filter(e=>e.offsetWidth).map(e=>e.innerText.trim()).filter(Boolean).slice(0,15))")
+            body = (t.js("document.body.innerText") or "")[:200].replace("\n", " ")
+            raise RuntimeError(f"unexpected signup step: {t.js('location.href')} | buttons={buttons}"
+                               f" | text={body!r}")
         fill(t, "#input-password-form_new-password", MASTER_PW)
         fill(t, "#input-password-form_new-password-confirm", MASTER_PW)
         t.js("""(() => {const c=document.querySelector('#input-password-form_check-for-breaches');
