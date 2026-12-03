@@ -1,6 +1,21 @@
 {
-  "tested": {
-    "1.37.2": {
+  "cells": {
+    "1.37.2|2.2.1": {
+      "duration_s": 141.0,
+      "has_item_key": false,
+      "item_name_decoded": true,
+      "ok": true,
+      "pad_errors": 0,
+      "reconciled": true,
+      "secrets_detected": 1,
+      "tested_at": "2026-12-03T14:13:53-0300",
+      "version": "1.37.2",
+      "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:2.2.1",
+      "vks_returncode": 0,
+      "vks_version": "2.2.1",
+      "webvault": "2026.7.0"
+    },
+    "1.37.2|pr-28-bd7b7ac6": {
       "duration_s": 147.2,
       "has_item_key": false,
       "item_name_decoded": true,
@@ -12,7 +27,22 @@
       "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:pr-28-bd7b7ac6",
       "webvault": "2026.7.0"
     },
-    "1.37.3": {
+    "1.37.3|2.2.1": {
+      "duration_s": 141.3,
+      "has_item_key": false,
+      "item_name_decoded": true,
+      "ok": true,
+      "pad_errors": 0,
+      "reconciled": true,
+      "secrets_detected": 1,
+      "tested_at": "2026-12-03T14:13:53-0300",
+      "version": "1.37.3",
+      "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:2.2.1",
+      "vks_returncode": 0,
+      "vks_version": "2.2.1",
+      "webvault": "2026.7.0"
+    },
+    "1.37.3|pr-28-bd7b7ac6": {
       "duration_s": 147.1,
       "has_item_key": false,
       "item_name_decoded": true,
@@ -24,7 +54,22 @@
       "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:pr-28-bd7b7ac6",
       "webvault": "2026.7.0"
     },
-    "1.37.4": {
+    "1.37.4|2.2.1": {
+      "duration_s": 141.0,
+      "has_item_key": false,
+      "item_name_decoded": true,
+      "ok": true,
+      "pad_errors": 0,
+      "reconciled": true,
+      "secrets_detected": 1,
+      "tested_at": "2026-12-03T14:13:53-0300",
+      "version": "1.37.4",
+      "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:2.2.1",
+      "vks_returncode": 0,
+      "vks_version": "2.2.1",
+      "webvault": "2026.7.0"
+    },
+    "1.37.4|pr-28-bd7b7ac6": {
       "duration_s": 111.7,
       "has_item_key": false,
       "item_name_decoded": true,
@@ -36,7 +81,52 @@
       "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:pr-28-bd7b7ac6",
       "webvault": "2026.7.0"
     },
-    "1.37.5": {
+    "1.37.5|2.1.0": {
+      "duration_s": 110.6,
+      "has_item_key": true,
+      "item_name_decoded": false,
+      "ok": false,
+      "pad_errors": 7,
+      "reconciled": false,
+      "secrets_detected": 0,
+      "tested_at": "2026-12-03T14:18:09-0300",
+      "version": "1.37.5",
+      "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:2.1.0",
+      "vks_returncode": 0,
+      "vks_version": "2.1.0",
+      "webvault": "2026.10.1"
+    },
+    "1.37.5|2.2.0": {
+      "duration_s": 137.7,
+      "has_item_key": true,
+      "item_name_decoded": true,
+      "ok": true,
+      "pad_errors": 0,
+      "reconciled": true,
+      "secrets_detected": 1,
+      "tested_at": "2026-12-03T14:18:36-0300",
+      "version": "1.37.5",
+      "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:2.2.0",
+      "vks_returncode": 0,
+      "vks_version": "2.2.0",
+      "webvault": "2026.10.1"
+    },
+    "1.37.5|2.2.1": {
+      "duration_s": 112.5,
+      "has_item_key": true,
+      "item_name_decoded": true,
+      "ok": true,
+      "pad_errors": 0,
+      "reconciled": true,
+      "secrets_detected": 1,
+      "tested_at": "2026-12-03T14:11:14-0300",
+      "version": "1.37.5",
+      "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:2.2.1",
+      "vks_returncode": 0,
+      "vks_version": "2.2.1",
+      "webvault": "2026.10.1"
+    },
+    "1.37.5|pr-28-bd7b7ac6": {
       "duration_s": 125.4,
       "has_item_key": true,
       "item_name_decoded": false,
@@ -48,5 +138,7 @@
       "vks_image": "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:pr-28-bd7b7ac6",
       "webvault": "2026.10.1"
     }
-  }
+  },
+  "errors": {},
+  "schema": 2
 }

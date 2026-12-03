@@ -1,8 +1,13 @@
 name: Vaultwarden compatibility
 
-# Vaultwarden x VKS matrix: every new Vaultwarden release runs in a throwaway container, the
-# user/org/item is created through the bundled web vault UI (the client defines the key format)
-# and the VKS image runs a dry-run sync against it.
+# Two questions, one harness:
+#   1. GATE — does the newest VKS work with the newest Vaultwarden? That must always be true, so
+#      it is the only blocking step.
+#   2. MATRIX — for a Vaultwarden version the newest VKS does not handle, which VKS release does?
+#      Informational: it fills the matrix and never turns the job red.
+#
+# The Vaultwarden side is a throwaway container; the user/org/item is created through the bundled
+# web vault UI (the client defines the key format) and the VKS image runs a dry-run sync against it.
 #
 # Pinned to ubuntu-24.04: browser tooling is not supported on the 26.04 image yet
 # ("Playwright does not support chromium on ubuntu26.04-x64"). This harness does not use
@@ -14,13 +19,18 @@ on:
   workflow_dispatch:
     inputs:
       versions:
-        description: "Specific versions (space separated). Empty = detect new releases."
+        description: "Specific Vaultwarden versions (space separated). Empty = detect new releases."
         required: false
         default: ""
       max_new:
         description: "Max new versions per run"
         required: false
         default: "3"
+
+env:
+  # Oldest Vaultwarden the harness can drive: 1.37.0/1.37.1 sign up on a different page
+  # ("unexpected signup step: #/signup"), so those two are out of scope for the driver.
+  MIN_VERSION: "1.37.2"
 
 # Results never touch the repository: this workflow only reads it. The verdicts live in the
 # run artifact and in the Actions cache, which is what keeps the next run from re-testing.
@@ -34,7 +44,7 @@ concurrency:
 jobs:
   compat:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: compat
@@ -53,20 +63,19 @@ jobs:
         working-directory: .
         run: |
           python3 - <<'PY'
-          import json, pathlib
-          baseline = pathlib.Path("compat/state.json")
+          import json, pathlib, sys
+          sys.path.insert(0, "compat")
+          import run_matrix as rm
           cached = pathlib.Path("compat/work/previous-state/state.json")
-          state = json.loads(baseline.read_text())
-          state.setdefault("tested", {})
-          state.setdefault("errors", {})
+          state = rm.load_state()  # migrates a v1 file on disk to the (VW, VKS) schema
           if cached.exists():
-              old = json.loads(cached.read_text())
-              state["tested"].update(old.get("tested", {}))
-              state["errors"].update(old.get("errors", {}))
-          for version in state["tested"]:
-              state["errors"].pop(version, None)
-          baseline.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-          print(f"state: {len(state['tested'])} tested, {len(state['errors'])} errors")
+              old = rm.migrate_state(json.loads(cached.read_text()))
+              state["cells"].update(old["cells"])
+              state["errors"].update(old["errors"])
+          for key in list(state["cells"]):
+              state["errors"].pop(key, None)
+          rm.save_state(state)
+          print(f"state: {len(state['cells'])} cells, {len(state['errors'])} errors")
           PY
 
       - name: Test Kubernetes (kind)
@@ -86,11 +95,22 @@ jobs:
         working-directory: .
         run: pip install --quiet websocket-client
 
-      - name: Matrix
+      - name: Gate — newest Vaultwarden × newest VKS
+        id: gate
+        continue-on-error: true
+        env:
+          # Set the repository variable VKS_IMAGE to test one specific image instead of the newest
+          # published release (the harness resolves it from the ghcr tag list).
+          VKS_IMAGE: ${{ vars.VKS_IMAGE }}
+          BROWSER_BIN: google-chrome
+          CONTAINER_RUNTIME: docker
+        run: python3 run_matrix.py --gate --min-version "$MIN_VERSION"
+
+      - name: Matrix — new releases and which VKS each version needs
         id: matrix
         continue-on-error: true
         env:
-          VKS_IMAGE: ${{ vars.VKS_IMAGE || 'ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:pr-28-bd7b7ac6' }}
+          VKS_IMAGE: ${{ vars.VKS_IMAGE }}
           BROWSER_BIN: google-chrome
           CONTAINER_RUNTIME: docker
           # Passed through the environment, never interpolated into the shell: workflow inputs
@@ -100,9 +120,10 @@ jobs:
         run: |
           if [ -n "$INPUT_VERSIONS" ]; then
             read -r -a VERSIONS <<< "$INPUT_VERSIONS"
-            python3 run_matrix.py --versions "${VERSIONS[@]}" --recheck --jobs 3
+            python3 run_matrix.py --versions "${VERSIONS[@]}" --recheck --jobs 2
           else
-            python3 run_matrix.py --jobs 3 --max-new "${INPUT_MAX_NEW:-3}"
+            python3 run_matrix.py --jobs 2 --max-new "${INPUT_MAX_NEW:-3}" --min-version "$MIN_VERSION"
+            python3 run_matrix.py --map --min-version "$MIN_VERSION"
           fi
 
       - name: Upload report
@@ -123,6 +144,8 @@ jobs:
           path: compat/state.json
           key: vks-compat-state-${{ github.run_id }}
 
-      - name: Fail when a version tested in this run breaks the VKS
-        if: steps.matrix.outcome == 'failure'
-        run: exit 1
+      - name: Fail when the newest Vaultwarden breaks the newest VKS
+        if: steps.gate.outcome == 'failure'
+        run: |
+          echo "::error::the newest Vaultwarden release does not work with the newest VKS release"
+          exit 1

@@ -1,7 +1,12 @@
 # Vaultwarden × VKS compatibility harness
 
-Answers one question for every new Vaultwarden release: *"does the VKS image we run in
-production still decrypt and sync the items this version creates?"*
+Answers two questions with one harness:
+
+1. **Gate** — does the **newest VKS** work with the **newest Vaultwarden**? That must always be
+   true, so it is the only blocking check.
+2. **Matrix** — when a Vaultwarden version does break, which Vaultwarden versions does a given
+   VKS release support? Each verdict is a cell keyed by `(<vaultwarden>, <vks>)`, so the report
+   answers "I run Vaultwarden x.y.z, which VKS do I need?".
 
 ## Why it exists
 
@@ -11,10 +16,14 @@ web vault **2026.10.x** (Vaultwarden **1.37.5**) every item carries its own key 
 through the API with our own crypto cannot see that, so the harness drives the **web vault UI
 bundled with each image**.
 
+Measured: Vaultwarden **1.37.5** passes on VKS **2.2.1** and **2.2.0** and fails on **2.1.0**
+(`DecryptString failed` ×7, no secret reconciled) — the per-item key unwrap landed in 2.2.0.
+
 ## What a run does
 
-1. Lists Vaultwarden tags on Docker Hub and keeps the ones not tested yet (`state.json`).
-2. For each new version, in parallel (`--jobs`):
+1. Resolves the Vaultwarden versions to test (Docker Hub) and the VKS release to test them
+   against (newest ghcr tag, or `--vks-versions`).
+2. For each cell, in parallel (`--jobs`):
    - starts `vaultwarden/server:<version>` in a throwaway container (self-signed TLS, sqlite in
      a temp dir, free port);
    - creates user + organization + item with custom fields **through the UI** in a headless
@@ -23,40 +32,51 @@ bundled with each image**.
    - runs the VKS image against the instance (`SYNC__DRYRUN=true`) and counts
      `DecryptString failed`, decoded items and whether the secret name came out readable;
    - records the verdict, removes the container and the temp dir.
-3. Regenerates `~/.television/artifacts/vks-compat/report.html`.
+3. Regenerates `~/.television/artifacts/vks-compat/report.html` (the matrix).
 
-Pass criteria: `pad_errors == 0`, at least one secret detected and the name decoded.
+Pass criteria: `pad_errors == 0`, at least one secret detected, the name decoded and the
+dry-run reconciled.
 
 ## Usage
 
 ```bash
-# only check whether a new release is pending (cheap, ~1s)
+# gate only: newest Vaultwarden × newest VKS, exit 1 when it breaks (~2 min)
+KUBE_CONTEXT=admin@ton-cluster python3 run_matrix.py --gate
+
+# only check whether something is pending (cheap, ~1-2s)
 python3 run_matrix.py --check
 
-# test up to 3 new releases, 3 in parallel
-KUBE_CONTEXT=admin@ton-cluster python3 run_matrix.py --jobs 3 --max-new 3
+# test up to 3 new releases against the newest VKS, 2 in parallel
+KUBE_CONTEXT=admin@ton-cluster python3 run_matrix.py --jobs 2 --max-new 3
 
-# specific versions
-python3 run_matrix.py --versions 1.37.5 1.37.6 --recheck --jobs 2
+# specific versions of both sides (fills matrix columns)
+python3 run_matrix.py --versions 1.37.5 --vks-versions 2.2.0 2.1.0 --jobs 2
+
+# for every version that breaks the newest VKS, walk back to the newest one that works
+python3 run_matrix.py --map
 ```
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VKS_IMAGE` | pr-28 tag pinned in fleet-manifests | image under test |
+| `VKS_IMAGE` | newest published release | pins the image under test (a PR tag, for instance) |
+| `VKS_REPO` / `VKS_REGISTRY` | `antoniolago/vaultwarden-kubernetes-secrets` / `ghcr.io` | where releases are listed from |
 | `KUBE_CONTEXT` | empty | rewrites the copied kubeconfig `current-context` for the dry-run (`admin@ton-cluster` locally; empty in CI where kind is the context) |
 | `BROWSER_BIN` | helium → chrome → chromium | headless browser binary |
 | `CONTAINER_RUNTIME` | podman if present, else docker | container runtime |
 | `COMPAT_JOBS` | 1 | default parallelism |
 
-Measured cost: ~2m20 for two versions in parallel (most of it is the UI seeding). With no new
-release the run finishes in seconds.
+Measured cost: ~2m20 for two cells in parallel (most of it is the UI seeding). With nothing
+pending the run finishes in seconds.
 
 ## Scheduling
 
 CI (recommended): `.github/workflows/vks-compat.yml` — Monday 06:00 UTC, `workflow_dispatch`
 for specific versions, kind cluster for the dry-run, verdicts kept in the Actions cache and the
-run artifact (the workflow only has `contents: read`: nothing is ever committed to the repo),
-and the job fails when a version tested in that run breaks the VKS.
+run artifact (the workflow only has `contents: read`: nothing is ever committed to the repo).
+
+- The **gate** step is the only one that can turn the job red.
+- The **matrix** step runs new releases and `--map`, and is `continue-on-error`: a Vaultwarden
+  release that needs an older VKS shows up in the report, not as a red build.
 
 Local alternative (systemd user timer). Replace `<checkout>` with the path where this
 repository lives on your machine (`%h` expands to your home directory):
@@ -66,7 +86,7 @@ repository lives on your machine (`%h` expands to your home directory):
 [Service]
 Type=oneshot
 Environment=KUBE_CONTEXT=admin@ton-cluster
-ExecStart=/usr/bin/python3 %h/<checkout>/compat/run_matrix.py --jobs 2 --max-new 3
+ExecStart=/usr/bin/python3 %h/<checkout>/compat/run_matrix.py --gate
 ```
 
 ```ini
@@ -100,7 +120,13 @@ the image you want to verify.
   fetching items): use kind in CI, a real cluster locally.
 - **The UI changes between versions**: 1.37.5 uses "Adicionar → Credencial" with a field modal,
   1.37.2–1.37.4 use "Criar → Credencial" with the same modal. The script tries both and fails
-  loudly, which is itself a signal that the client changed.
+  loudly, which is itself a signal that the client changed. 1.37.0 and 1.37.1 sign up on yet
+  another page (`unexpected signup step: #/signup`), so the harness starts at 1.37.2
+  (`--min-version`).
+- **Container and namespace names must carry the cell**: two cells of the same Vaultwarden
+  version (different VKS releases) run in parallel, so `vwcompat-<version>`, `vkscompat-<version>`
+  and `compat-ns-<version>` collided — the second cell killed the first container and died with
+  "signup form not found". Both names now end in the cell's port.
 - **You cannot create an organization item through the API with a user token**: both
   `POST /api/ciphers` and `POST /api/ciphers/create` answer 422 on 1.37.5, so the scenario
   inserts the cipher straight into the sqlite with the org key.

@@ -48,7 +48,12 @@ BROWSER_BIN = os.environ.get("BROWSER_BIN") or shutil.which("helium") or shutil.
 CONTAINER_RUNTIME = os.environ.get("CONTAINER_RUNTIME") or ("podman" if shutil.which("podman") else "docker")
 KUBE_CONTEXT = os.environ.get("KUBE_CONTEXT", "")
 KUBECTL = shutil.which("kubectl") or "kubectl"
-DEFAULT_VKS_IMAGE = "ghcr.io/antoniolago/vaultwarden-kubernetes-secrets:pr-28-bd7b7ac6"
+SCHEMA = 2
+VKS_REGISTRY = os.environ.get("VKS_REGISTRY", "ghcr.io")
+VKS_REPO = os.environ.get("VKS_REPO", "antoniolago/vaultwarden-kubernetes-secrets")
+# Only a fallback for when the registry tag listing is unreachable: the real default is the
+# newest published release, resolved by `vks_releases()`.
+DEFAULT_VKS_IMAGE = f"{VKS_REGISTRY}/{VKS_REPO}:latest"
 MASTER_PW = "CompatLab2026!Key#42"
 LAB_EMAIL_DOMAIN = "lag0.local"
 LAB_LOCALE = "pt-BR"  # pinned so the web vault UI labels are stable
@@ -69,7 +74,7 @@ def free_port():
     return p
 
 
-def dockerhub_versions(limit=40):
+def dockerhub_versions(limit=100):
     url = ("https://hub.docker.com/v2/repositories/vaultwarden/server/tags"
            f"?page_size={limit}&ordering=last_updated")
     with urllib.request.urlopen(url, timeout=30) as r:
@@ -87,10 +92,61 @@ def semver_key(v):
     return tuple(int(x) for x in v.split("."))
 
 
+def cell_key(vw_version, vks_version):
+    return f"{vw_version}|{vks_version}"
+
+
+def image_version(image):
+    """Tag of an image reference (`ghcr.io/x/y:2.2.1` → `2.2.1`)."""
+    leaf = image.rsplit("/", 1)[-1]
+    return leaf.split(":", 1)[1] if ":" in leaf else leaf
+
+
+def vks_image_ref(version):
+    return f"{VKS_REGISTRY}/{VKS_REPO}:{version}"
+
+
+def ghcr_tags(repo=VKS_REPO, registry=VKS_REGISTRY):
+    """Every tag of the image, through the registry API (the package is public)."""
+    token_url = f"https://{registry}/token?scope=repository:{repo}:pull&service={registry}"
+    with urllib.request.urlopen(token_url, timeout=30) as r:
+        token = json.load(r)["token"]
+    req = urllib.request.Request(f"https://{registry}/v2/{repo}/tags/list?n=1000",
+                                 headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r).get("tags") or []
+
+
+def vks_releases(min_version):
+    """Published VKS releases, newest first."""
+    tags = [t for t in ghcr_tags() if re.fullmatch(r"\d+\.\d+\.\d+", t)]
+    tags = [t for t in tags if semver_key(t) >= semver_key(min_version)]
+    return sorted(tags, key=semver_key, reverse=True)
+
+
+def latest_vaultwarden(min_version):
+    versions = [v for v in dockerhub_versions() if semver_key(v) >= semver_key(min_version)]
+    return max(versions, key=semver_key) if versions else None
+
+
 def load_state():
-    if STATE.exists():
-        return json.loads(STATE.read_text())
-    return {"tested": {}}
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    return migrate_state(state)
+
+
+def migrate_state(state):
+    """v1 keyed results by Vaultwarden version only; v2 keys every verdict by (VW, VKS)."""
+    state.setdefault("errors", {})
+    state.setdefault("cells", {})
+    if state.get("schema") != SCHEMA:
+        for vw, rec in state.pop("tested", {}).items():
+            state["cells"][cell_key(vw, image_version(rec.get("vks_image", "")))] = rec
+        errors = {}
+        for key, rec in state["errors"].items():
+            errors[cell_key(rec.get("version", key), image_version(rec.get("vks_image", "")))] = rec
+        state["errors"] = errors
+        state["schema"] = SCHEMA
+    return state
 
 
 def save_state(state):
@@ -369,14 +425,14 @@ class Instance:
         self.version = version
         self.port = free_port()
         self.base = f"https://127.0.0.1:{self.port}"
-        self.name = f"vwcompat-{version.replace('.', '')}"
+        self.name = f"vwcompat-{version.replace('.', '')}-{self.port}"
         self.data = WORK / f"data-{self.port}"
         self.email = f"compat-{version.replace('.', '-')}@{LAB_EMAIL_DOMAIN}"
         self.org = f"CompatOrg {version}"
         self.item = f"compat-item-{version}"
         if not re.fullmatch(r"\d+\.\d+\.\d+", version):
             raise ValueError(f"unexpected version format: {version!r}")
-        self.namespace = f"{TARGET_NAMESPACE_PREFIX}-{version.replace('.', '-')}"
+        self.namespace = f"{TARGET_NAMESPACE_PREFIX}-{version.replace('.', '-')}-{self.port}"
         self.namespace_created = False
         self.kubeconfig = None
         self.fields = [("namespaces", self.namespace), ("secret-name", self.item), ("token", "abc123")]
@@ -491,7 +547,7 @@ def run_vks(inst, vks_image):
             break
         time.sleep(1)
 
-    tag = f"vkscompat-{inst.version.replace('.', '')}"
+    tag = f"vkscompat-{inst.version.replace('.', '')}-{inst.port}"
     log = WORK / f"log-{inst.port}.txt"
     cmd = [CONTAINER_RUNTIME, "run", "--rm", "--name", tag, "--network=host",
            "-e", f"BW_CLIENTID=user.{uid}", "-e", f"BW_CLIENTSECRET={secret}",
@@ -564,7 +620,8 @@ def cleanup_namespace(inst):
     subprocess.run([*kubectl, "delete", "ns", inst.namespace, "--wait=false"], capture_output=True)
 
 
-def test_version(version, vks_image):
+def test_version(version, vks_version, vks_image=None):
+    vks_image = vks_image or vks_image_ref(vks_version)
     inst = Instance(version)
     started = time.time()
     try:
@@ -590,6 +647,7 @@ def test_version(version, vks_image):
               and not vks["process_failed"])
         return {
             "version": version,
+            "vks_version": vks_version,
             "webvault": wv,
             "has_item_key": has_key,
             "vks_image": vks_image,
@@ -609,10 +667,34 @@ def test_version(version, vks_image):
 
 # ----------------------------------------------------------------------------- report
 
-def write_report(state, pending):
-    rows = sorted(state["tested"].values(), key=lambda r: semver_key(r["version"]))
-    fails = [r for r in rows if not r["ok"]]
-    html = ["""<!doctype html><html lang="en"><head><meta charset="utf-8">
+def versions_of(state):
+    return sorted({r["version"] for r in state["cells"].values()}, key=semver_key)
+
+
+def recommended_vks(state, vw, columns):
+    """Newest VKS release that passed for this Vaultwarden version (columns: newest first)."""
+    for vks in columns:
+        rec = state["cells"].get(cell_key(vw, vks))
+        if rec and rec.get("ok"):
+            return vks
+    return None
+
+
+def write_report(state, pending, gate=None):
+    cells = state["cells"]
+    # Only released tags make columns: test images (pr-28-bd7b7ac6) are cells, not versions.
+    columns = sorted({r.get("vks_version") or image_version(r.get("vks_image", ""))
+                      for r in cells.values()
+                      if re.fullmatch(r"\d+\.\d+\.\d+",
+                                      r.get("vks_version") or image_version(r.get("vks_image", "")))},
+                     key=semver_key, reverse=True)
+    rows = sorted({r["version"] for r in cells.values()}, key=semver_key, reverse=True)
+    fails = [r for r in cells.values() if not r["ok"]]
+    gate_rec = cells.get(cell_key(*gate)) if gate else None
+    gate_state = ("OK" if gate_rec and gate_rec["ok"] else
+                  "FALHA" if gate_rec else "não testado")
+
+    html = ["""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <title>VKS × Vaultwarden — matriz de compatibilidade</title>
 <style>
 :root{color-scheme:light dark}
@@ -621,36 +703,66 @@ h1{font-size:18px;margin:0 0 4px}h2{font-size:14px;margin:22px 0 8px}
 .sub{color:var(--muted-foreground,#666);margin-bottom:16px}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{border:1px solid var(--border,#ddd);padding:6px 9px;text-align:left}
-th{background:var(--card,#f6f6f6)}
+th{background:var(--card,#f6f6f6);white-space:nowrap}
 code{font-family:ui-monospace,Menlo,monospace;font-size:12px}
 .bad{color:#b42318;font-weight:600}.good{color:#067647;font-weight:600}
+.mut{color:var(--muted-foreground,#888)}
 .note{border-left:3px solid var(--accent,#4a7dff);background:var(--card,#f7f8fa);padding:8px 12px;margin:12px 0}
 </style></head><body>""",
             "<h1>VKS × Vaultwarden — matriz de compatibilidade</h1>",
             f'<div class="sub">last run: {time.strftime("%Y-%m-%d %H:%M")} · '
-            f'<code>{len(rows)}</code> versions tested · VKS image <code>{rows[-1]["vks_image"] if rows else "-"}</code></div>']
+            f'<code>{len(cells)}</code> cells · '
+            f'<code>{len(rows)}</code> Vaultwarden versions · '
+            f'<code>{len(columns)}</code> VKS releases</div>']
+
+    if gate:
+        cls = "good" if gate_state == "OK" else "bad"
+        html.append(f'<div class="note"><b>Gate:</b> Vaultwarden <code>{gate[0]}</code> × '
+                    f'VKS <code>{gate[1]}</code> → <span class="{cls}">{gate_state}</span>. '
+                    'The newest release of each must always pass; older Vaultwarden versions may '
+                    'need an older VKS (see the last column).</div>')
+
+    html.append("<h2>Matriz</h2><table><thead><tr><th>Vaultwarden</th>"
+                + "".join(f"<th>VKS {c}</th>" for c in columns)
+                + "<th>VKS recomendado</th></tr></thead><tbody>")
+    for vw in rows:
+        html.append(f"<tr><td><b>{vw}</b></td>")
+        for vks in columns:
+            rec = cells.get(cell_key(vw, vks))
+            if not rec:
+                html.append('<td class="mut">–</td>')
+                continue
+            cls = "good" if rec["ok"] else "bad"
+            label = "OK" if rec["ok"] else "falha"
+            tip = (f'{rec["tested_at"][:16]} · pad errors {rec["pad_errors"]} · '
+                   f'secrets {rec["secrets_detected"]} · ciphers.key '
+                   f'{"yes" if rec["has_item_key"] else "no"}')
+            html.append(f'<td class="{cls}" title="{tip}">{label}</td>')
+        best = recommended_vks(state, vw, columns)
+        newest = columns[0] if columns else None
+        if best is None:
+            html.append('<td class="bad">nenhum testado</td>')
+        elif best == newest:
+            html.append(f'<td class="good">{best} (atual)</td>')
+        else:
+            html.append(f'<td>{best}</td>')
+        html.append("</tr>")
+    html.append("</tbody></table>")
 
     if fails:
-        html.append(f'<div class="note"><b>{len(fails)} version(s) break the VKS.</b> '
-                    'Items created by the web vault of these versions carry <code>ciphers.key</code> (per-item key).</div>')
-    html.append("<h2>Results</h2><table><thead><tr><th>Vaultwarden</th><th>web vault</th>"
-                "<th>ciphers.key</th><th>VKS</th><th>pad errors</th><th>secrets</th><th>tested at</th></tr></thead><tbody>")
-    for r in rows:
-        cls = "good" if r["ok"] else "bad"
-        html.append(
-            f'<tr><td><b>{r["version"]}</b></td><td>{r["webvault"] or "-"}</td>'
-            f'<td>{"yes" if r["has_item_key"] else "no"}</td>'
-            f'<td class="{cls}">{"OK" if r["ok"] else "FALHA"}</td>'
-            f'<td>{r["pad_errors"]}</td><td>{r["secrets_detected"]}</td>'
-            f'<td>{r["tested_at"][:16]}</td></tr>')
-    html.append("</tbody></table>")
+        broken = sorted({r["version"] for r in fails if not r.get("ok")}, key=semver_key)
+        html.append(f'<p class="sub">{len(fails)} célula(s) falharam em '
+                    f'{len(broken)} versão(ões) do Vaultwarden: {", ".join(broken)}. '
+                    'Itens criados por essas versões do web vault carregam '
+                    '<code>ciphers.key</code> (chave por item).</p>')
 
     if pending:
         html.append("<h2>Pending</h2><ul>" + "".join(f"<li>{v}</li>" for v in pending) + "</ul>")
-    html.append('<h2>How it works</h2><p class="sub">Each version runs in a throwaway container with a self-signed TLS cert; '
-                'a user+org+item is created <b>through the bundled web vault UI</b> (the client defines the key format) '
-                'the sqlite is inspected (<code>ciphers.key</code>) and the VKS image runs in '
-                '<code>SYNC__DRYRUN</code> against it. Failure = padding error or item name could not be decoded.</p>')
+    html.append('<h2>How it works</h2><p class="sub">Each cell runs a throwaway Vaultwarden container '
+                'with a self-signed TLS cert; a user+org+item is created <b>through the bundled web vault '
+                'UI</b> (the client defines the key format), the sqlite is inspected (<code>ciphers.key</code>) '
+                'and the VKS image runs in <code>SYNC__DRYRUN</code> against it. Failure = padding error or '
+                'item name could not be decoded.</p>')
     html.append("</body></html>")
 
     rendered = "\n".join(html)
@@ -663,110 +775,181 @@ code{font-family:ui-monospace,Menlo,monospace;font-size:12px}
 
 # ----------------------------------------------------------------------------- main
 
+def resolve_latest_vks(min_version):
+    """The newest published VKS release; VKS_IMAGE pins an explicit tag instead."""
+    if os.environ.get("VKS_IMAGE"):
+        image = os.environ["VKS_IMAGE"]
+        return image_version(image), image
+    try:
+        releases = vks_releases(min_version)
+    except Exception as e:
+        print(f"warning: could not list VKS releases ({e}); falling back to {DEFAULT_VKS_IMAGE}",
+              file=sys.stderr)
+        releases = []
+    if releases:
+        return releases[0], vks_image_ref(releases[0])
+    return image_version(DEFAULT_VKS_IMAGE), DEFAULT_VKS_IMAGE
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--versions", nargs="*")
+    ap = argparse.ArgumentParser(description="Vaultwarden × VKS compatibility matrix")
+    ap.add_argument("--versions", nargs="*", help="Vaultwarden versions to test")
+    ap.add_argument("--vks-versions", nargs="*",
+                    help="VKS releases to test against them (default: the newest published one)")
     ap.add_argument("--max-new", type=int, default=3)
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--min-version", default="1.37.0")
-    ap.add_argument("--recheck", action="store_true", help="re-test versions already in state")
+    ap.add_argument("--min-version", default="1.37.0",
+                    help="oldest Vaultwarden version to consider")
+    ap.add_argument("--min-vks-version", default="2.0.0",
+                    help="oldest VKS release the matrix walks back to")
+    ap.add_argument("--max-vks-back", type=int, default=3,
+                    help="how many older VKS releases --map tries per failing version")
+    ap.add_argument("--recheck", action="store_true", help="re-test cells already in state")
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("COMPAT_JOBS", "1")),
-                    help="versions tested in parallel (each one gets its own port/container/profile)")
+                    help="cells tested in parallel (each one gets its own port/container/profile)")
+    ap.add_argument("--gate", action="store_true",
+                    help="only newest Vaultwarden × newest VKS; exit non-zero when it breaks")
+    ap.add_argument("--map", dest="map_vks", action="store_true",
+                    help="for versions that fail the newest VKS, find the newest VKS that still works")
     args = ap.parse_args()
 
     WORK.mkdir(parents=True, exist_ok=True)
     state = load_state()
-    vks_image = os.environ.get("VKS_IMAGE", DEFAULT_VKS_IMAGE)
+    latest_vks, latest_image = resolve_latest_vks(args.min_vks_version)
 
+    def run_batch(pairs):
+        """Test (vw, vks) pairs, recording every verdict as it lands. Returns (fails, errors)."""
+        ensure_cert()
+        print(f"== testing {len(pairs)} cell(s): "
+              + ", ".join(f"{vw}×{vks}" for vw, vks in pairs), flush=True)
+
+        def one(pair):
+            vw, vks = pair
+            try:
+                return pair, test_version(vw, vks), None
+            except Exception as e:  # harness failure, not a product verdict
+                return pair, None, str(e)[:300]
+
+        if args.jobs > 1 and len(pairs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(pairs))) as pool:
+                results = list(pool.map(one, pairs))
+        else:
+            results = [one(pair) for pair in pairs]
+
+        fails, errors = [], []
+        for (vw, vks), res, err in results:
+            key = cell_key(vw, vks)
+            if err:
+                # Harness failure, not a product verdict: the cell stays pending.
+                state["errors"][key] = {
+                    "version": vw, "vks_version": vks, "vks_image": vks_image_ref(vks),
+                    "error": err, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+                errors.append((vw, vks))
+                print(f"   {vw} × {vks}: harness error: {err}", flush=True)
+            else:
+                assert res is not None  # `one()` returns a verdict or an error, never both
+                state["cells"][key] = res
+                state["errors"].pop(key, None)
+                if not res["ok"]:
+                    fails.append((vw, vks))
+                print(f"   {vw} × {vks}: {'OK' if res['ok'] else 'FALHA'} webvault={res['webvault']} "
+                      f"item_key={res['has_item_key']} pad={res['pad_errors']} "
+                      f"secrets={res['secrets_detected']} ({res['duration_s']}s)", flush=True)
+            save_state(state)
+        return fails, errors
+
+    # ---- gate: the newest Vaultwarden must work with the newest VKS. Nothing else is tested.
+    if args.gate:
+        try:
+            vw = max(args.versions, key=semver_key) if args.versions else latest_vaultwarden(args.min_version)
+        except Exception as e:
+            print(f"cannot read Docker Hub tags: {e}", file=sys.stderr)
+            sys.exit(2)
+        if not vw:
+            print(f"no Vaultwarden release >= {args.min_version} on Docker Hub", file=sys.stderr)
+            sys.exit(2)
+        pair = (vw, latest_vks)
+        key = cell_key(*pair)
+        if args.recheck or key not in state["cells"] or key in state["errors"]:
+            run_batch([pair])
+        write_report(state, [], gate=pair)
+        rec = state["cells"].get(key)
+        ok = bool(rec and rec["ok"]) and key not in state["errors"]
+        print(f"gate: Vaultwarden {vw} × VKS {latest_vks} ({latest_image}) → "
+              f"{'OK' if ok else 'FALHA'} · report: {REPORT}")
+        sys.exit(0 if ok else 1)
+
+    # ---- map: for every version that breaks the newest VKS, find the newest one that works.
+    if args.map_vks:
+        try:
+            releases = vks_releases(args.min_vks_version)
+        except Exception as e:
+            print(f"cannot list VKS releases: {e}", file=sys.stderr)
+            sys.exit(2)
+        older = [v for v in releases if semver_key(v) < semver_key(latest_vks)][:args.max_vks_back]
+        targets = [vw for vw in versions_of(state)
+                   if (state["cells"].get(cell_key(vw, latest_vks)) or {}).get("ok") is False]
+        print(f"== mapping {len(targets)} version(s) that break VKS {latest_vks} back through "
+              f"{', '.join(older) or 'no older release'}", flush=True)
+        for vw in targets:
+            for vks in older:
+                key = cell_key(vw, vks)
+                if key not in state["cells"] or key in state["errors"]:
+                    run_batch([(vw, vks)])
+                if (state["cells"].get(key) or {}).get("ok"):
+                    print(f"   support: Vaultwarden {vw} → VKS {vks}", flush=True)
+                    break
+            else:
+                print(f"   support: Vaultwarden {vw} → no VKS release >= {args.min_vks_version} "
+                      f"passes yet", flush=True)
+        write_report(state, [])
+        print(f"report: {REPORT}")
+        sys.exit(0)
+
+    # ---- incremental: new Vaultwarden releases against the newest VKS.
     if args.versions:
         candidates = args.versions
     else:
         try:
-            candidates = [v for v in dockerhub_versions() if semver_key(v) >= semver_key(args.min_version)]
+            candidates = [v for v in dockerhub_versions()
+                          if semver_key(v) >= semver_key(args.min_version)]
         except Exception as e:
             print(f"warning: docker hub check failed ({e}); using state only", file=sys.stderr)
             candidates = []
 
-    state.setdefault("errors", {})
+    targets = sorted({v for v in (args.vks_versions or [latest_vks])},
+                     key=semver_key, reverse=True)
 
-    def is_pending(v):
-        if args.recheck or v in state["errors"]:
-            return True
-        record = state["tested"].get(v)
-        if record is None:
-            return True
-        # A different image invalidates previous results: the question being asked changed.
-        return record.get("vks_image") != vks_image
+    def is_pending(vw):
+        return args.recheck or any(
+            cell_key(vw, vks) in state["errors"] or cell_key(vw, vks) not in state["cells"]
+            for vks in targets)
 
-    pending = [v for v in candidates if is_pending(v)]
+    pending = [v for v in sorted(candidates, key=semver_key) if is_pending(v)]
     if args.check:
-        print(json.dumps({"pending": pending, "tested": len(state["tested"])}))
+        print(json.dumps({"pending": pending, "vks": targets, "cells": len(state["cells"])}))
         return
 
     if not pending:
-        rows, fails = write_report(state, [])
-        print(f"nothing new (min {args.min_version}); {len(rows)} versions in history; report: {REPORT}")
+        write_report(state, [])
+        print(f"nothing new (Vaultwarden >= {args.min_version} × VKS {', '.join(targets)}); "
+              f"{len(state['cells'])} cell(s) in history; report: {REPORT}")
         return
 
     # Explicit versions are a direct request: test all of them, ignore the incremental limit.
     batch = pending if args.versions else pending[:args.max_new]
-    ensure_cert()  # before the pool, so parallel workers never race on the TLS pair
-    if args.jobs > 1 and len(batch) > 1:
-        from concurrent.futures import ThreadPoolExecutor
-
-        def _run(v):
-            try:
-                return v, test_version(v, vks_image), None
-            except Exception as e:  # harness failure, not a product verdict
-                return v, None, str(e)[:300]
-
-        print(f"== testing {len(batch)} versions with {min(args.jobs, len(batch))} jobs", flush=True)
-        with ThreadPoolExecutor(max_workers=min(args.jobs, len(batch))) as pool:
-            for v, res, err in pool.map(_run, batch):
-                if err:
-                    # Harness failure, not a product verdict: keep it pending for the next run.
-                    print(f"   {v}: harness error: {err}", flush=True)
-                    state["errors"][v] = {
-                        "version": v, "error": err,
-                        "vks_image": vks_image,
-                        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-                else:
-                    state["tested"][v] = res
-                    state["errors"].pop(v, None)
-                    print(f"   {v}: {'OK' if res['ok'] else 'FALHA'} webvault={res['webvault']} "
-                          f"item_key={res['has_item_key']} pad={res['pad_errors']} "
-                          f"secrets={res['secrets_detected']} ({res['duration_s']}s)", flush=True)
-                save_state(state)
-    else:
-        for v in batch:
-            print(f"== {v}: starting lab...", flush=True)
-            try:
-                res = test_version(v, vks_image)
-                state["tested"][v] = res
-                state["errors"].pop(v, None)
-                save_state(state)
-                print(f"   {'OK' if res['ok'] else 'FALHA'}: webvault={res['webvault']} "
-                      f"item_key={res['has_item_key']} pad={res['pad_errors']} "
-                      f"secrets={res['secrets_detected']} ({res['duration_s']}s)", flush=True)
-            except Exception as e:
-                # Harness failure, not a product verdict: keep it pending for the next run.
-                print(f"   {v}: harness error: {e}", flush=True)
-                state["errors"][v] = {
-                    "version": v, "error": str(e)[:300],
-                    "vks_image": vks_image,
-                    "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-                save_state(state)
-
-    batch_fails = [v for v in batch if v in state["tested"] and not state["tested"][v].get("ok")]
-    batch_errors = [v for v in batch if v in state["errors"]]
-    if batch_errors:
-        print(f"harness errors (kept pending): {', '.join(batch_errors)}")
-    rows, fails = write_report(state, [v for v in pending[args.max_new:]])
-    print(f"\n{len(rows)} versions in history · {len(fails)} failing "
-          f"(in this run: {len(batch_fails)}/{len(batch)}) · report: {REPORT}")
-    # Exit reflects this run: a failure, or a batch where no version got a verdict because the
-    # harness itself broke (kept pending for the next run, but the job must not look green).
-    sys.exit(1 if (batch_fails or batch_errors) else 0)
+    pairs = [(vw, vks) for vw in batch for vks in targets
+             if args.recheck or cell_key(vw, vks) in state["errors"]
+             or cell_key(vw, vks) not in state["cells"]]
+    fails, errors = run_batch(pairs)
+    rest = [v for v in pending if v not in batch]
+    write_report(state, rest)
+    print(f"\n{len(state['cells'])} cell(s) in history · report: {REPORT}")
+    if errors:
+        print(f"harness errors (kept pending): {', '.join(f'{v}×{k}' for v, k in errors)}")
+    # Exit reflects this run: a failure, or cells the harness could not judge.
+    sys.exit(1 if (fails or errors) else 0)
 
 
 if __name__ == "__main__":
