@@ -58,6 +58,16 @@ class RecommendationTest(unittest.TestCase):
         self.assertIsNone(rm.recommended_vks(self.state, "1.37.2", self.columns))
 
 
+class MapTargetsTest(unittest.TestCase):
+    def test_only_versions_that_fail_the_newest_release_are_mapped_back(self):
+        state = rm.migrate_state({"schema": rm.SCHEMA, "cells": {}, "errors": {}})
+        state["cells"][rm.cell_key("1.37.5", "2.2.1")] = cell("1.37.5", "2.2.1", ok=True)
+        state["cells"][rm.cell_key("1.37.4", "2.2.1")] = cell("1.37.4", "2.2.1", ok=False, pad=7)
+        state["cells"][rm.cell_key("1.37.3", "2.1.0")] = cell("1.37.3", "2.1.0", ok=True)
+        self.assertEqual(rm.map_targets(state, "2.2.1"), ["1.37.4"])
+        self.assertEqual(rm.map_targets(state, "2.1.0"), [])
+
+
 class ReportTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

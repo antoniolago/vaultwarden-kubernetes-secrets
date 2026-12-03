@@ -683,6 +683,12 @@ def versions_of(state):
     return sorted({r["version"] for r in state["cells"].values()}, key=semver_key)
 
 
+def map_targets(state, latest_vks):
+    """Vaultwarden versions with a recorded failure on the newest VKS: the ones --map walks back."""
+    return [vw for vw in versions_of(state)
+            if (state["cells"].get(cell_key(vw, latest_vks)) or {}).get("ok") is False]
+
+
 def recommended_vks(state, vw, columns):
     """Newest VKS release that passed for this Vaultwarden version (columns: newest first)."""
     for vks in columns:
@@ -899,8 +905,7 @@ def main():
             print(f"cannot list VKS releases: {e}", file=sys.stderr)
             sys.exit(2)
         older = [v for v in releases if semver_key(v) < semver_key(latest_vks)][:args.max_vks_back]
-        targets = [vw for vw in versions_of(state)
-                   if (state["cells"].get(cell_key(vw, latest_vks)) or {}).get("ok") is False]
+        targets = map_targets(state, latest_vks)
         print(f"== mapping {len(targets)} version(s) that break VKS {latest_vks} back through "
               f"{', '.join(older) or 'no older release'}", flush=True)
         for vw in targets:
