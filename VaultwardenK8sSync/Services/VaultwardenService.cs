@@ -8,6 +8,7 @@ using Konscious.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using VaultwardenK8sSync.Models;
 using VaultwardenK8sSync.Configuration;
+using VaultwardenK8sSync.Services.Crypto;
 
 namespace VaultwardenK8sSync.Services;
 
@@ -19,12 +20,18 @@ public class VaultwardenService : IVaultwardenService
 {
     private readonly ILogger<VaultwardenService> _logger;
     private readonly VaultwardenSettings _config;
+    /// <summary>
+    /// Sent on every API request. Vaultwarden 1.38 requires the header on every login and rejects
+    /// V2 accounts below 2026.10.1 (2026.10.2 for desktop device types; the login below declares
+    /// device type 6).
+    /// </summary>
+    internal const string ClientVersion = "2026.11.0";
+
     private readonly HttpClient _httpClient;
     private bool _isAuthenticated = false;
     private string? _accessToken;
-    private byte[]? _encryptionKey;
-    private byte[]? _macKey;
-    private readonly Dictionary<string, (byte[] encKey, byte[] macKey)> _orgKeys = new();
+    private SymmetricKey? _userKey;
+    private readonly Dictionary<string, SymmetricKey> _orgKeys = new();
     private int _consecutiveEmptyResults = 0;
     private DateTime _lastSuccessfulFetch = DateTime.MinValue;
 
@@ -46,7 +53,7 @@ public class VaultwardenService : IVaultwardenService
 
         // Bitwarden/Vaultwarden requires a valid semver in the Bitwarden-Client-Version header
         // on API requests. Without this, Bitwarden-compatible servers may reject requests.
-        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Bitwarden-Client-Version", "2024.12.0");
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Bitwarden-Client-Version", ClientVersion);
     }
 
     public async Task<bool> AuthenticateAsync()
@@ -307,33 +314,39 @@ public class VaultwardenService : IVaultwardenService
                 masterKey = DeriveKeyPbkdf2(_config.MasterPassword, email.ToLowerInvariant(), kdfIterations);
             }
 
-            // Decrypt the symmetric key - try multiple approaches
-            byte[]? symKey = null;
+            // Decrypt the user key. V1 accounts store 64 raw bytes (enc key || mac key); V2 accounts
+            // (Vaultwarden 1.38+) store a COSE_Key holding a 32-byte XAES-256-GCM key.
+            SymmetricKey? symKey = null;
+            byte[]? decryptedKey = null;
             string keyMethod = "none";
-            
+
             if (kdfType == 0) // PBKDF2
             {
                 // Try 1: Plain PBKDF2 without HKDF (legacy accounts, E2E tests)
-                symKey = DecryptSymmetricKey(encryptedKey, masterKey);
-                if (symKey != null && symKey.Length >= 64)
+                decryptedKey = DecryptSymmetricKey(encryptedKey, masterKey);
+                if (decryptedKey is { Length: 64 })
                 {
+                    symKey = SymmetricKey.TryParseKeyBytes(decryptedKey);
                     keyMethod = "PBKDF2-plain";
                 }
-                else
+
+                if (symKey == null)
                 {
                     // Try 2: HKDF-stretched keys with MAC verification (modern accounts)
                     var stretchedEncKey = HkdfStretch(masterKey, "enc", 32);
                     var stretchedMacKey = HkdfStretch(masterKey, "mac", 32);
-                    symKey = DecryptSymmetricKey(encryptedKey, stretchedEncKey, stretchedMacKey);
-                    if (symKey != null && symKey.Length >= 64)
+                    decryptedKey = DecryptSymmetricKey(encryptedKey, stretchedEncKey, stretchedMacKey);
+                    symKey = decryptedKey != null ? SymmetricKey.TryParseKeyBytes(decryptedKey) : null;
+                    if (symKey != null)
                     {
                         keyMethod = "PBKDF2-HKDF";
                     }
                     else
                     {
                         // Try 3: HKDF enc key only, no MAC verification
-                        symKey = DecryptSymmetricKey(encryptedKey, stretchedEncKey);
-                        if (symKey != null && symKey.Length >= 64)
+                        decryptedKey = DecryptSymmetricKey(encryptedKey, stretchedEncKey);
+                        symKey = decryptedKey != null ? SymmetricKey.TryParseKeyBytes(decryptedKey) : null;
+                        if (symKey != null)
                             keyMethod = "PBKDF2-HKDF-noMAC";
                     }
                 }
@@ -342,30 +355,32 @@ public class VaultwardenService : IVaultwardenService
             {
                 // Argon2id already includes HKDF in DeriveKeyArgon2id, but need mac key too
                 var macKey = HkdfStretch(masterKey, "mac", 32);
-                symKey = DecryptSymmetricKey(encryptedKey, masterKey, macKey);
-                if (symKey != null && symKey.Length >= 64)
+                decryptedKey = DecryptSymmetricKey(encryptedKey, masterKey, macKey);
+                symKey = decryptedKey != null ? SymmetricKey.TryParseKeyBytes(decryptedKey) : null;
+                if (symKey != null)
                     keyMethod = "Argon2id-HKDF";
                 else
                 {
-                    symKey = DecryptSymmetricKey(encryptedKey, masterKey);
-                    if (symKey != null && symKey.Length >= 64)
+                    decryptedKey = DecryptSymmetricKey(encryptedKey, masterKey);
+                    symKey = decryptedKey != null ? SymmetricKey.TryParseKeyBytes(decryptedKey) : null;
+                    if (symKey != null)
                         keyMethod = "Argon2id-noMAC";
                 }
             }
-            
-            _logger.LogDebug("Key derivation: KDF={KdfType}, iterations={Iterations}, method={Method}", 
+
+            _logger.LogDebug("Key derivation: KDF={KdfType}, iterations={Iterations}, method={Method}",
                 kdfType, kdfIterations, keyMethod);
-            
-            if (symKey == null || symKey.Length < 64)
+
+            if (symKey == null)
             {
-                _logger.LogError("Failed to decrypt symmetric key (got {Length} bytes)", symKey?.Length ?? 0);
+                _logger.LogError("Failed to decrypt symmetric key (got {Length} bytes)", decryptedKey?.Length ?? 0);
                 return false;
             }
 
-            _logger.LogDebug("Symmetric key decrypted: {Length} bytes", symKey.Length);
+            _logger.LogDebug("Symmetric key decrypted: {Length} bytes ({Algorithm})",
+                symKey.Key.Length, symKey.Algorithm);
 
-            _encryptionKey = symKey[..32];
-            _macKey = symKey[32..64];
+            _userKey = symKey;
 
             // Decrypt user's private key and organization keys from profile
             await DecryptOrgKeysFromProfile(profile, encryptedPrivateKey);
@@ -546,39 +561,28 @@ public class VaultwardenService : IVaultwardenService
         if (cipher.TryGetProperty("deletedDate", out var deletedDateProp) || cipher.TryGetProperty("DeletedDate", out deletedDateProp))
             item.DeletedDate = deletedDateProp.ValueKind != JsonValueKind.Null ? deletedDateProp.GetDateTime() : null;
 
-        // Decrypt name (use org key if item belongs to org)
+        // Use the org key for organization items, the user key otherwise.
         var orgId = item.OrganizationId;
-        var hasOrgKey = !string.IsNullOrEmpty(orgId) && _orgKeys.ContainsKey(orgId);
-        if (!string.IsNullOrEmpty(orgId) && !hasOrgKey)
-            _logger.LogWarning("Item {Id}: orgId={OrgId} but NO matching org key!", item.Id, orgId);
+        SymmetricKey? wrappingKey = _userKey;
+        if (!string.IsNullOrEmpty(orgId))
+        {
+            if (_orgKeys.TryGetValue(orgId, out var orgKey))
+                wrappingKey = orgKey;
+            else
+                _logger.LogWarning("Item {Id}: orgId={OrgId} but NO matching org key!", item.Id, orgId);
+        }
 
         // Newer clients (web vault 2026.10+) store a per-item key in cipher.key, wrapped with the
         // org (or user) key. Everything else in the item is encrypted with that item key.
-        byte[]? itemEncKey = null;
+        var contentKey = wrappingKey;
         if ((cipher.TryGetProperty("key", out var itemKeyProp) || cipher.TryGetProperty("Key", out itemKeyProp))
             && itemKeyProp.ValueKind == JsonValueKind.String
             && !string.IsNullOrEmpty(itemKeyProp.GetString()))
         {
-            var wrappingEncKey = hasOrgKey ? _orgKeys[orgId!].encKey : _encryptionKey;
-            var wrappingMacKey = hasOrgKey ? _orgKeys[orgId!].macKey : _macKey;
-            var itemKeyBytes = DecryptToBytesWithKey(itemKeyProp.GetString(), wrappingEncKey, wrappingMacKey);
-            if (itemKeyBytes != null && itemKeyBytes.Length >= 64)
-            {
-                itemEncKey = itemKeyBytes[..32];
-                _logger.LogDebug("Item {Id}: per-item key unwrapped ({Len} bytes)", item.Id, itemKeyBytes.Length);
-            }
-            else
-            {
-                _logger.LogWarning("Item {Id}: could not unwrap per-item key, falling back to org/user key", item.Id);
-            }
+            var itemKey = UnwrapItemKey(itemKeyProp.GetString()!, wrappingKey, item.Id);
+            if (itemKey != null)
+                contentKey = itemKey;
         }
-        
-        if (cipher.TryGetProperty("name", out var nameProp) || cipher.TryGetProperty("Name", out nameProp))
-            item.Name = DecryptString(nameProp.GetString(), orgId, itemEncKey) ?? string.Empty;
-
-        // Decrypt notes
-        if (cipher.TryGetProperty("notes", out var notesProp) || cipher.TryGetProperty("Notes", out notesProp))
-            item.Notes = (notesProp.ValueKind != JsonValueKind.Null ? DecryptString(notesProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
 
         // Get collection IDs
         if (cipher.TryGetProperty("collectionIds", out var collProp) || cipher.TryGetProperty("CollectionIds", out collProp))
@@ -592,82 +596,110 @@ public class VaultwardenService : IVaultwardenService
             }
         }
 
-        // Parse login data (type 1)
-        if (item.Type == 1)
+        // V2 accounts seal personal items into cipher.data; organization items stay field-encrypted.
+        var blobDecrypted = false;
+        if ((cipher.TryGetProperty("data", out var dataProp) || cipher.TryGetProperty("Data", out dataProp))
+            && dataProp.ValueKind == JsonValueKind.String
+            && dataProp.GetString() is { Length: > 0 } blobJson
+            && contentKey != null)
         {
-            if (cipher.TryGetProperty("login", out var loginProp) || cipher.TryGetProperty("Login", out loginProp))
+            try
             {
-                item.Login = new LoginInfo();
+                ApplyBlobContent(item, CipherBlob.Decrypt(blobJson, contentKey));
+                blobDecrypted = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Item {Id}: failed to decrypt blob cipher: {Message}", item.Id, ex.Message);
+            }
+        }
 
-                if (loginProp.TryGetProperty("username", out var userProp) || loginProp.TryGetProperty("Username", out userProp))
-                    item.Login.Username = (userProp.ValueKind != JsonValueKind.Null ? DecryptString(userProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
+        if (!blobDecrypted)
+        {
+            if (cipher.TryGetProperty("name", out var nameProp) || cipher.TryGetProperty("Name", out nameProp))
+                item.Name = DecryptString(nameProp.GetString(), contentKey) ?? string.Empty;
 
-                if (loginProp.TryGetProperty("password", out var passProp) || loginProp.TryGetProperty("Password", out passProp))
-                    item.Login.Password = (passProp.ValueKind != JsonValueKind.Null ? DecryptString(passProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
+            // Decrypt notes
+            if (cipher.TryGetProperty("notes", out var notesProp) || cipher.TryGetProperty("Notes", out notesProp))
+                item.Notes = (notesProp.ValueKind != JsonValueKind.Null ? DecryptString(notesProp.GetString(), contentKey) : null) ?? string.Empty;
 
-                if (loginProp.TryGetProperty("totp", out var totpProp) || loginProp.TryGetProperty("Totp", out totpProp))
-                    item.Login.Totp = totpProp.ValueKind != JsonValueKind.Null ? DecryptString(totpProp.GetString(), orgId, itemEncKey) : null;
-
-                // Parse URIs
-                if (loginProp.TryGetProperty("uris", out var urisProp) || loginProp.TryGetProperty("Uris", out urisProp))
+            // Parse login data (type 1)
+            if (item.Type == 1)
+            {
+                if (cipher.TryGetProperty("login", out var loginProp) || cipher.TryGetProperty("Login", out loginProp))
                 {
-                    if (urisProp.ValueKind == JsonValueKind.Array)
+                    item.Login = new LoginInfo();
+
+                    if (loginProp.TryGetProperty("username", out var userProp) || loginProp.TryGetProperty("Username", out userProp))
+                        item.Login.Username = (userProp.ValueKind != JsonValueKind.Null ? DecryptString(userProp.GetString(), contentKey) : null) ?? string.Empty;
+
+                    if (loginProp.TryGetProperty("password", out var passProp) || loginProp.TryGetProperty("Password", out passProp))
+                        item.Login.Password = (passProp.ValueKind != JsonValueKind.Null ? DecryptString(passProp.GetString(), contentKey) : null) ?? string.Empty;
+
+                    if (loginProp.TryGetProperty("totp", out var totpProp) || loginProp.TryGetProperty("Totp", out totpProp))
+                        item.Login.Totp = totpProp.ValueKind != JsonValueKind.Null ? DecryptString(totpProp.GetString(), contentKey) : null;
+
+                    // Parse URIs
+                    if (loginProp.TryGetProperty("uris", out var urisProp) || loginProp.TryGetProperty("Uris", out urisProp))
                     {
-                        item.Login.Uris = new List<UriInfo>();
-                        foreach (var uri in urisProp.EnumerateArray())
+                        if (urisProp.ValueKind == JsonValueKind.Array)
                         {
-                            if (uri.TryGetProperty("uri", out var uriVal) || uri.TryGetProperty("Uri", out uriVal))
+                            item.Login.Uris = new List<UriInfo>();
+                            foreach (var uri in urisProp.EnumerateArray())
                             {
-                                var decryptedUri = DecryptString(uriVal.GetString(), orgId, itemEncKey);
-                                if (!string.IsNullOrEmpty(decryptedUri))
+                                if (uri.TryGetProperty("uri", out var uriVal) || uri.TryGetProperty("Uri", out uriVal))
                                 {
-                                    item.Login.Uris.Add(new UriInfo { Uri = decryptedUri });
+                                    var decryptedUri = DecryptString(uriVal.GetString(), contentKey);
+                                    if (!string.IsNullOrEmpty(decryptedUri))
+                                    {
+                                        item.Login.Uris.Add(new UriInfo { Uri = decryptedUri });
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Parse SSH key data (type 5)
-        if (item.Type == 5)
-        {
-            if (cipher.TryGetProperty("sshKey", out var sshKeyProp) || cipher.TryGetProperty("SshKey", out sshKeyProp))
+            // Parse SSH key data (type 5)
+            if (item.Type == 5)
             {
-                item.SshKey = new SshKeyInfo();
-                if (sshKeyProp.TryGetProperty("privateKey", out var privateKeyProp) || sshKeyProp.TryGetProperty("PrivateKey", out privateKeyProp))
-                    item.SshKey.PrivateKey = (privateKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(privateKeyProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
-                if (sshKeyProp.TryGetProperty("publicKey", out var publicKeyProp) || sshKeyProp.TryGetProperty("PublicKey", out publicKeyProp))
-                    item.SshKey.PublicKey = (publicKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(publicKeyProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
-                if (sshKeyProp.TryGetProperty("keyFingerprint", out var keyFingerprintProp) || sshKeyProp.TryGetProperty("KeyFingerprint", out keyFingerprintProp))
-                    item.SshKey.Fingerprint = (keyFingerprintProp.ValueKind != JsonValueKind.Null ? DecryptString(keyFingerprintProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
-            }
-        }
-
-        // Parse fields
-        if (cipher.TryGetProperty("fields", out var fieldsProp) || cipher.TryGetProperty("Fields", out fieldsProp))
-        {
-            if (fieldsProp.ValueKind == JsonValueKind.Array)
-            {
-                var fieldCount = fieldsProp.GetArrayLength();
-                _logger.LogDebug("Item {Name} has {FieldCount} fields", item.Name, fieldCount);
-                item.Fields = new List<FieldInfo>();
-                foreach (var field in fieldsProp.EnumerateArray())
+                if (cipher.TryGetProperty("sshKey", out var sshKeyProp) || cipher.TryGetProperty("SshKey", out sshKeyProp))
                 {
-                    var vwField = new FieldInfo();
+                    item.SshKey = new SshKeyInfo();
+                    if (sshKeyProp.TryGetProperty("privateKey", out var privateKeyProp) || sshKeyProp.TryGetProperty("PrivateKey", out privateKeyProp))
+                        item.SshKey.PrivateKey = (privateKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(privateKeyProp.GetString(), contentKey) : null) ?? string.Empty;
+                    if (sshKeyProp.TryGetProperty("publicKey", out var publicKeyProp) || sshKeyProp.TryGetProperty("PublicKey", out publicKeyProp))
+                        item.SshKey.PublicKey = (publicKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(publicKeyProp.GetString(), contentKey) : null) ?? string.Empty;
+                    if (sshKeyProp.TryGetProperty("keyFingerprint", out var keyFingerprintProp) || sshKeyProp.TryGetProperty("KeyFingerprint", out keyFingerprintProp))
+                        item.SshKey.Fingerprint = (keyFingerprintProp.ValueKind != JsonValueKind.Null ? DecryptString(keyFingerprintProp.GetString(), contentKey) : null) ?? string.Empty;
+                }
+            }
 
-                    if (field.TryGetProperty("name", out var fnProp) || field.TryGetProperty("Name", out fnProp))
-                        vwField.Name = (fnProp.ValueKind != JsonValueKind.Null ? DecryptString(fnProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
+            // Parse fields
+            if (cipher.TryGetProperty("fields", out var fieldsProp) || cipher.TryGetProperty("Fields", out fieldsProp))
+            {
+                if (fieldsProp.ValueKind == JsonValueKind.Array)
+                {
+                    var fieldCount = fieldsProp.GetArrayLength();
+                    _logger.LogDebug("Item {Name} has {FieldCount} fields", item.Name, fieldCount);
+                    item.Fields = new List<FieldInfo>();
+                    foreach (var field in fieldsProp.EnumerateArray())
+                    {
+                        var vwField = new FieldInfo();
 
-                    if (field.TryGetProperty("value", out var fvProp) || field.TryGetProperty("Value", out fvProp))
-                        vwField.Value = (fvProp.ValueKind != JsonValueKind.Null ? DecryptString(fvProp.GetString(), orgId, itemEncKey) : null) ?? string.Empty;
+                        if (field.TryGetProperty("name", out var fnProp) || field.TryGetProperty("Name", out fnProp))
+                            vwField.Name = (fnProp.ValueKind != JsonValueKind.Null ? DecryptString(fnProp.GetString(), contentKey) : null) ?? string.Empty;
 
-                    if (field.TryGetProperty("type", out var ftProp) || field.TryGetProperty("Type", out ftProp))
-                        vwField.Type = ftProp.GetInt32();
+                        if (field.TryGetProperty("value", out var fvProp) || field.TryGetProperty("Value", out fvProp))
+                            vwField.Value = (fvProp.ValueKind != JsonValueKind.Null ? DecryptString(fvProp.GetString(), contentKey) : null) ?? string.Empty;
 
-                    _logger.LogDebug("Parsed field: name='{Name}', value='{Value}'", vwField.Name, vwField.Value?.Substring(0, Math.Min(20, vwField.Value?.Length ?? 0)));
-                    item.Fields.Add(vwField);
+                        if (field.TryGetProperty("type", out var ftProp) || field.TryGetProperty("Type", out ftProp))
+                            vwField.Type = ftProp.GetInt32();
+
+                        _logger.LogDebug("Parsed field: name='{Name}', value='{Value}'", vwField.Name, vwField.Value?.Substring(0, Math.Min(20, vwField.Value?.Length ?? 0)));
+                        item.Fields.Add(vwField);
+                    }
                 }
             }
         }
@@ -688,7 +720,7 @@ public class VaultwardenService : IVaultwardenService
                     if (att.TryGetProperty("fileName", out var attNameProp) || att.TryGetProperty("FileName", out attNameProp))
                     {
                         var encryptedFileName = attNameProp.ValueKind != JsonValueKind.Null ? (attNameProp.GetString() ?? string.Empty) : string.Empty;
-                        attInfo.FileName = DecryptString(encryptedFileName, orgId, itemEncKey) ?? encryptedFileName;
+                        attInfo.FileName = DecryptString(encryptedFileName, contentKey) ?? encryptedFileName;
                     }
 
                     if (att.TryGetProperty("size", out var attSizeProp) || att.TryGetProperty("Size", out attSizeProp))
@@ -715,6 +747,67 @@ public class VaultwardenService : IVaultwardenService
         }
 
         return item;
+    }
+
+    private SymmetricKey? UnwrapItemKey(string encrypted, SymmetricKey? wrappingKey, string itemId)
+    {
+        if (wrappingKey == null)
+            return null;
+
+        try
+        {
+            var bytes = EncString.Decrypt(encrypted, wrappingKey);
+            var key = SymmetricKey.TryParseKeyBytes(bytes);
+            if (key != null)
+            {
+                _logger.LogDebug("Item {Id}: per-item key unwrapped ({Len} bytes, {Algorithm})",
+                    itemId, key.Key.Length, key.Algorithm);
+                return key;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Item {Id}: per-item key decrypt failed: {Message}", itemId, ex.Message);
+        }
+
+        _logger.LogWarning("Item {Id}: could not unwrap per-item key, falling back to org/user key", itemId);
+        return null;
+    }
+
+    private static void ApplyBlobContent(VaultwardenItem item, CipherBlobContent blob)
+    {
+        item.Name = blob.Name;
+        item.Notes = blob.Notes ?? string.Empty;
+
+        if (blob.Login != null)
+        {
+            item.Login = new LoginInfo
+            {
+                Username = blob.Login.Username ?? string.Empty,
+                Password = blob.Login.Password ?? string.Empty,
+                Totp = blob.Login.Totp,
+                Uris = blob.Login.Uris.Count > 0
+                    ? blob.Login.Uris.Select(u => new UriInfo { Uri = u }).ToList()
+                    : null
+            };
+        }
+
+        if (blob.SshKey != null)
+        {
+            item.SshKey = new SshKeyInfo
+            {
+                PrivateKey = blob.SshKey.PrivateKey ?? string.Empty,
+                PublicKey = blob.SshKey.PublicKey ?? string.Empty,
+                Fingerprint = blob.SshKey.Fingerprint ?? string.Empty
+            };
+        }
+
+        if (blob.Fields.Count > 0)
+        {
+            item.Fields = blob.Fields
+                .Select(f => new FieldInfo { Name = f.Name, Value = f.Value ?? string.Empty, Type = f.Type })
+                .ToList();
+        }
     }
 
     private async Task<bool> SyncVaultAsync()
@@ -785,8 +878,8 @@ public class VaultwardenService : IVaultwardenService
     {
         _isAuthenticated = false;
         _accessToken = null;
-        _encryptionKey = null;
-        _macKey = null;
+        _userKey = null;
+        _orgKeys.Clear();
         _httpClient.DefaultRequestHeaders.Authorization = null;
         return Task.CompletedTask;
     }
@@ -922,38 +1015,38 @@ public class VaultwardenService : IVaultwardenService
     private Task DecryptOrgKeysFromProfile(JsonElement profile, string? encryptedPrivateKey)
     {
         _orgKeys.Clear();
-        
-        if (!profile.TryGetProperty("organizations", out var orgs) && 
-            !profile.TryGetProperty("Organizations", out orgs))
+
+        // Decrypt user's RSA private key first (needed for org key decryption). V1 stores "2.",
+        // V2 stores a COSE "7." EncString under the user key.
+        RSA? rsaPrivateKey = null;
+        if (!string.IsNullOrEmpty(encryptedPrivateKey) && _userKey != null)
         {
-            return Task.CompletedTask;
+            try
+            {
+                var privateKeyBytes = EncString.Decrypt(encryptedPrivateKey, _userKey);
+                rsaPrivateKey = RSA.Create();
+                rsaPrivateKey.ImportPkcs8PrivateKey(privateKeyBytes, out _);
+                _logger.LogDebug("Decrypted user's RSA private key");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Failed to decrypt/import RSA private key: {Message}", ex.Message);
+                rsaPrivateKey?.Dispose();
+                rsaPrivateKey = null;
+            }
         }
 
-        // Decrypt user's RSA private key first (needed for org key decryption)
-        RSA? rsaPrivateKey = null;
-        if (!string.IsNullOrEmpty(encryptedPrivateKey))
+        if (!profile.TryGetProperty("organizations", out var orgs) &&
+            !profile.TryGetProperty("Organizations", out orgs))
         {
-            var privateKeyBytes = DecryptToBytes(encryptedPrivateKey);
-            if (privateKeyBytes != null)
-            {
-                try
-                {
-                    rsaPrivateKey = RSA.Create();
-                    rsaPrivateKey.ImportPkcs8PrivateKey(privateKeyBytes, out _);
-                    _logger.LogDebug("Decrypted user's RSA private key");
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning("Failed to import RSA private key: {Message}", ex.Message);
-                    rsaPrivateKey = null;
-                }
-            }
+            rsaPrivateKey?.Dispose();
+            return Task.CompletedTask;
         }
 
         foreach (var org in orgs.EnumerateArray())
         {
             string? orgId = null, encryptedKey = null;
-            
+
             if (org.TryGetProperty("id", out var idProp) || org.TryGetProperty("Id", out idProp))
                 orgId = idProp.GetString();
             if (org.TryGetProperty("key", out var keyProp) || org.TryGetProperty("Key", out keyProp))
@@ -962,30 +1055,41 @@ public class VaultwardenService : IVaultwardenService
             if (string.IsNullOrEmpty(orgId) || string.IsNullOrEmpty(encryptedKey))
                 continue;
 
-            // Org keys are RSA-encrypted (type 4) or AES-encrypted (type 2)
-            byte[]? decryptedOrgKey = null;
-            
-            if (encryptedKey.StartsWith("4.") && rsaPrivateKey != null)
+            // Org keys are RSA-OAEP encrypted (type 4, still used by V2 accounts) or wrapped
+            // with the user key (type 2 in V1, type 7 COSE in V2).
+            SymmetricKey? orgKey = null;
+            try
             {
-                // RSA-OAEP encrypted org key
-                decryptedOrgKey = DecryptRsaOaep(encryptedKey, rsaPrivateKey);
+                if (encryptedKey.StartsWith("4.") && rsaPrivateKey != null)
+                {
+                    var orgKeyBytes = DecryptRsaOaep(encryptedKey, rsaPrivateKey);
+                    if (orgKeyBytes != null)
+                        orgKey = SymmetricKey.TryParseKeyBytes(orgKeyBytes);
+                }
+                else if (encryptedKey.StartsWith("2.") || encryptedKey.StartsWith("7."))
+                {
+                    if (_userKey != null)
+                    {
+                        var orgKeyBytes = EncString.Decrypt(encryptedKey, _userKey);
+                        orgKey = SymmetricKey.TryParseKeyBytes(orgKeyBytes);
+                    }
+                }
             }
-            else if (encryptedKey.StartsWith("2."))
+            catch (Exception ex)
             {
-                // AES encrypted (fallback)
-                decryptedOrgKey = DecryptToBytes(encryptedKey);
+                _logger.LogDebug("Org key decrypt failed for {OrgId}: {Message}", orgId, ex.Message);
             }
 
-            if (decryptedOrgKey != null && decryptedOrgKey.Length >= 64)
+            if (orgKey != null)
             {
-                _orgKeys[orgId] = (decryptedOrgKey[..32], decryptedOrgKey[32..64]);
-                _logger.LogDebug("Decrypted org key for {OrgId}: {Len} bytes", 
-                    orgId, decryptedOrgKey.Length);
+                _orgKeys[orgId] = orgKey;
+                _logger.LogDebug("Decrypted org key for {OrgId}: {Len} bytes ({Algorithm})",
+                    orgId, orgKey.Key.Length, orgKey.Algorithm);
             }
             else
             {
-                _logger.LogWarning("Failed to decrypt org key for {OrgId} (type: {Type}, gotLen: {Len})", 
-                    orgId, encryptedKey.Length > 2 ? encryptedKey[..2] : "?", decryptedOrgKey?.Length ?? 0);
+                _logger.LogWarning("Failed to decrypt org key for {OrgId} (type: {Type})",
+                    orgId, encryptedKey.Length > 2 ? encryptedKey[..2] : "?");
             }
         }
 
@@ -1007,84 +1111,6 @@ public class VaultwardenService : IVaultwardenService
         catch (Exception ex)
         {
             _logger.LogDebug("RSA decryption failed: {Message}", ex.Message);
-            return null;
-        }
-    }
-
-    private byte[]? DecryptToBytes(string? encrypted)
-    {
-        if (string.IsNullOrEmpty(encrypted) || _encryptionKey == null)
-            return null;
-
-        try
-        {
-            if (!encrypted.StartsWith("2."))
-                return null;
-
-            var parts = encrypted[2..].Split('|');
-            if (parts.Length < 2)
-                return null;
-
-            var iv = Convert.FromBase64String(parts[0]);
-            var data = Convert.FromBase64String(parts[1]);
-
-            using var aes = Aes.Create();
-            aes.Key = _encryptionKey;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using var decryptor = aes.CreateDecryptor();
-            return decryptor.TransformFinalBlock(data, 0, data.Length);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private byte[]? DecryptToBytesWithKey(string? encrypted, byte[]? encKey, byte[]? macKey)
-    {
-        if (string.IsNullOrEmpty(encrypted) || encKey == null)
-            return null;
-
-        try
-        {
-            if (!encrypted.StartsWith("2."))
-                return null;
-
-            var parts = encrypted[2..].Split('|');
-            if (parts.Length < 2)
-                return null;
-
-            var iv = Convert.FromBase64String(parts[0]);
-            var data = Convert.FromBase64String(parts[1]);
-
-            if (parts.Length > 2 && macKey != null)
-            {
-                using var hmac = new HMACSHA256(macKey);
-                var macData = new byte[iv.Length + data.Length];
-                iv.CopyTo(macData, 0);
-                data.CopyTo(macData, iv.Length);
-                if (!hmac.ComputeHash(macData).SequenceEqual(Convert.FromBase64String(parts[2])))
-                {
-                    _logger.LogDebug("Per-item key MAC verification failed");
-                    return null;
-                }
-            }
-
-            using var aes = Aes.Create();
-            aes.Key = encKey;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using var decryptor = aes.CreateDecryptor();
-            return decryptor.TransformFinalBlock(data, 0, data.Length);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug("DecryptToBytesWithKey failed: {Message}", ex.Message);
             return null;
         }
     }
@@ -1145,51 +1171,28 @@ public class VaultwardenService : IVaultwardenService
         }
     }
 
-    private string? DecryptString(string? encrypted, string? orgId = null, byte[]? itemEncKey = null)
+    private string? DecryptString(string? encrypted, SymmetricKey? key)
     {
-        // Per-item key wins; otherwise org key if the item belongs to an org; otherwise user key
-        byte[]? encKey = itemEncKey ?? _encryptionKey;
-        bool usingOrgKey = false;
-        if (itemEncKey == null && !string.IsNullOrEmpty(orgId) && _orgKeys.TryGetValue(orgId, out var orgKeyPair))
-        {
-            encKey = orgKeyPair.encKey;
-            usingOrgKey = true;
-        }
-
-        if (string.IsNullOrEmpty(encrypted) || encKey == null)
+        if (string.IsNullOrEmpty(encrypted) || key == null)
         {
             return null;
         }
 
+        // Values without a known EncString prefix are stored in plain text.
+        if (!encrypted.StartsWith("2.", StringComparison.Ordinal) &&
+            !encrypted.StartsWith("7.", StringComparison.Ordinal))
+        {
+            return encrypted;
+        }
+
         try
         {
-            // Format: 2.{iv}|{data}|{mac}
-            if (!encrypted.StartsWith("2."))
-            {
-                return encrypted; // Return as-is if not encrypted
-            }
-
-            var parts = encrypted[2..].Split('|');
-            if (parts.Length < 2)
-                return null;
-
-            var iv = Convert.FromBase64String(parts[0]);
-            var data = Convert.FromBase64String(parts[1]);
-
-            using var aes = Aes.Create();
-            aes.Key = encKey;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using var decryptor = aes.CreateDecryptor();
-            var decrypted = decryptor.TransformFinalBlock(data, 0, data.Length);
-            return Encoding.UTF8.GetString(decrypted);
+            return EncString.DecryptString(encrypted, key);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("DecryptString failed: {Error} (usingOrgKey={UsingOrgKey}, prefix: {Prefix})", 
-                ex.Message, usingOrgKey, encrypted.Substring(0, Math.Min(20, encrypted.Length)));
+            _logger.LogWarning("DecryptString failed: {Error} (prefix: {Prefix})",
+                ex.Message, encrypted[..Math.Min(20, encrypted.Length)]);
             return null;
         }
     }
@@ -1246,129 +1249,34 @@ public class VaultwardenService : IVaultwardenService
     {
         try
         {
-            var decryptedKey = DecryptToBytesWithOrgKey(encryptedKey, orgId);
-            if (decryptedKey == null || decryptedKey.Length < 32)
+            SymmetricKey? wrappingKey = _userKey;
+            if (!string.IsNullOrEmpty(orgId) && _orgKeys.TryGetValue(orgId, out var orgKey))
+                wrappingKey = orgKey;
+            if (wrappingKey == null)
+                return null;
+
+            var attachmentKeyBytes = EncString.Decrypt(encryptedKey, wrappingKey);
+            var attachmentKey = SymmetricKey.TryParseKeyBytes(attachmentKeyBytes);
+            if (attachmentKey == null ||
+                attachmentKey.Algorithm is SymmetricKeyAlgorithm.Aes256Gcm or SymmetricKeyAlgorithm.XAes256Gcm)
             {
                 _logger.LogWarning("Failed to decrypt attachment key");
                 return null;
             }
 
-            byte[] encKey;
-            byte[]? macKey = null;
-            if (decryptedKey.Length >= 64)
-            {
-                encKey = decryptedKey[..32];
-                macKey = decryptedKey[32..64];
-            }
-            else
-            {
-                encKey = decryptedKey;
-            }
-
             var contentStr = Encoding.UTF8.GetString(encryptedContent);
-            if (!contentStr.StartsWith("2."))
+            if (!contentStr.StartsWith("2.", StringComparison.Ordinal) &&
+                !contentStr.StartsWith("7.", StringComparison.Ordinal))
             {
                 _logger.LogDebug("Attachment content does not appear to be encrypted, returning as-is");
                 return encryptedContent;
             }
 
-            var parts = contentStr[2..].Split('|');
-            if (parts.Length < 2)
-            {
-                _logger.LogWarning("Invalid encrypted content format for attachment");
-                return null;
-            }
-
-            var iv = Convert.FromBase64String(parts[0]);
-            var data = Convert.FromBase64String(parts[1]);
-
-            if (parts.Length > 2 && !string.IsNullOrEmpty(parts[2]) && macKey != null)
-            {
-                var mac = Convert.FromBase64String(parts[2]);
-                using var hmac = new HMACSHA256(macKey);
-                var macData = new byte[iv.Length + data.Length];
-                iv.CopyTo(macData, 0);
-                data.CopyTo(macData, iv.Length);
-                var computedMac = hmac.ComputeHash(macData);
-                if (!computedMac.SequenceEqual(mac))
-                {
-                    _logger.LogWarning("Attachment content MAC verification failed");
-                    return null;
-                }
-            }
-
-            using var aes = Aes.Create();
-            aes.Key = encKey;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using var decryptor = aes.CreateDecryptor();
-            return decryptor.TransformFinalBlock(data, 0, data.Length);
+            return EncString.Decrypt(contentStr, attachmentKey);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to decrypt attachment content");
-            return null;
-        }
-    }
-
-    private byte[]? DecryptToBytesWithOrgKey(string? encrypted, string? orgId = null)
-    {
-        byte[]? encKey = _encryptionKey;
-        byte[]? macKey = _macKey;
-        if (!string.IsNullOrEmpty(orgId) && _orgKeys.TryGetValue(orgId, out var orgKeyPair))
-        {
-            encKey = orgKeyPair.encKey;
-            macKey = orgKeyPair.macKey;
-        }
-
-        if (string.IsNullOrEmpty(encrypted) || encKey == null)
-            return null;
-
-        try
-        {
-            if (!encrypted.StartsWith("2."))
-                return null;
-
-            var parts = encrypted[2..].Split('|');
-            if (parts.Length < 2)
-                return null;
-
-            var iv = Convert.FromBase64String(parts[0]);
-            var data = Convert.FromBase64String(parts[1]);
-
-            // Verify MAC if present and macKey available
-            if (parts.Length > 2 && !string.IsNullOrEmpty(parts[2]) && macKey != null)
-            {
-                var mac = Convert.FromBase64String(parts[2]);
-                using var hmac = new HMACSHA256(macKey);
-                var macData = new byte[iv.Length + data.Length];
-                iv.CopyTo(macData, 0);
-                data.CopyTo(macData, iv.Length);
-                var computedMac = hmac.ComputeHash(macData);
-                if (!computedMac.SequenceEqual(mac))
-                {
-                    _logger.LogWarning("MAC verification failed for encrypted data (org: {OrgId})", orgId ?? "personal");
-                    return null;
-                }
-            }
-            else if (parts.Length > 2 && string.IsNullOrEmpty(parts[2]) && macKey != null)
-            {
-                _logger.LogWarning("Empty MAC in encrypted data (org: {OrgId})", orgId ?? "personal");
-            }
-
-            using var aes = Aes.Create();
-            aes.Key = encKey;
-            aes.IV = iv;
-            aes.Mode = CipherMode.CBC;
-            aes.Padding = PaddingMode.PKCS7;
-
-            using var decryptor = aes.CreateDecryptor();
-            return decryptor.TransformFinalBlock(data, 0, data.Length);
-        }
-        catch
-        {
             return null;
         }
     }

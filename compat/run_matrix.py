@@ -58,6 +58,9 @@ MASTER_PW = "CompatLab2026!Key#42"
 LAB_EMAIL_DOMAIN = "lag0.local"
 LAB_LOCALE = "pt-BR"  # pinned so the web vault UI labels are stable
 TARGET_NAMESPACE_PREFIX = "compat-ns"  # per-version namespace: keeps parallel runs isolated
+# Vaultwarden 1.38 rejects logins that advertise a client older than 2026.10.1 (2026.10.2 for
+# desktop device types), so every harness request must announce a current client.
+CLIENT_VERSION = "2026.11.0"
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -512,8 +515,8 @@ def _req(url, data=None, headers=None, form=True):
     if data is not None:
         body = urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode()
     r = urllib.request.Request(url, data=body, method="POST" if body else "GET")
-    r.add_header("Bitwarden-Client-Version", "2024.12.0")
-    r.add_header("User-Agent", "Bitwarden_Desktop/2026.7.0")
+    r.add_header("Bitwarden-Client-Version", CLIENT_VERSION)
+    r.add_header("User-Agent", f"Bitwarden_Desktop/{CLIENT_VERSION}")
     if body:
         r.add_header("Content-Type",
                      "application/x-www-form-urlencoded" if form else "application/json")
@@ -843,8 +846,9 @@ def main():
 
         def one(pair):
             vw, vks = pair
+            image = latest_image if vks == latest_vks else vks_image_ref(vks)
             try:
-                return pair, test_version(vw, vks), None
+                return pair, test_version(vw, vks, image), None
             except Exception as e:  # harness failure, not a product verdict
                 return pair, None, str(e)[:300]
 

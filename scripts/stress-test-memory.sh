@@ -208,6 +208,7 @@ log_ok "Test user registered with UUID: $USER_UUID"
 header "Verifying API key login"
 
 TOKEN_RESPONSE=$(curl -sf -X POST http://localhost:8080/identity/connect/token \
+  -H "Bitwarden-Client-Version: 2026.11.0" \
   -d "grant_type=client_credentials&client_id=user.${USER_UUID}&client_secret=${TEST_API_KEY}&scope=api&deviceType=8&deviceIdentifier=stress-device-001&deviceName=stress-test")
 
 ACCESS_TOKEN=$(echo "$TOKEN_RESPONSE" | python3 -c "import json,sys; print(json.load(sys.stdin)['access_token'])" 2>/dev/null)

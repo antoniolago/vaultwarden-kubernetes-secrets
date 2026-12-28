@@ -167,8 +167,8 @@ def api_session(inst):
                                        deviceIdentifier=str(uuid.uuid4()), deviceName="repro")).encode()
     r = urllib.request.Request(inst.base + "/identity/connect/token", data=body, method="POST")
     r.add_header("Content-Type", "application/x-www-form-urlencoded")
-    r.add_header("Bitwarden-Client-Version", "2024.12.0")
-    r.add_header("User-Agent", "Bitwarden_Desktop/2026.7.0")
+    r.add_header("Bitwarden-Client-Version", lab.CLIENT_VERSION)
+    r.add_header("User-Agent", f"Bitwarden_Desktop/{lab.CLIENT_VERSION}")
     with urllib.request.urlopen(r, timeout=30, context=lab._noverify()) as x:
         return json.loads(x.read().decode())["access_token"]
 
@@ -176,8 +176,8 @@ def api_session(inst):
 def api_get(inst, token, path):
     r = urllib.request.Request(inst.base + path)
     r.add_header("Authorization", "Bearer " + token)
-    r.add_header("Bitwarden-Client-Version", "2024.12.0")
-    r.add_header("User-Agent", "Bitwarden_Desktop/2026.7.0")
+    r.add_header("Bitwarden-Client-Version", lab.CLIENT_VERSION)
+    r.add_header("User-Agent", f"Bitwarden_Desktop/{lab.CLIENT_VERSION}")
     with urllib.request.urlopen(r, timeout=30, context=lab._noverify()) as x:
         return json.loads(x.read().decode())
 
@@ -186,8 +186,8 @@ def api_post(inst, token, path, body):
     r = urllib.request.Request(inst.base + path, data=json.dumps(body).encode(), method="POST")
     r.add_header("Authorization", "Bearer " + token)
     r.add_header("Content-Type", "application/json")
-    r.add_header("Bitwarden-Client-Version", "2024.12.0")
-    r.add_header("User-Agent", "Bitwarden_Desktop/2026.7.0")
+    r.add_header("Bitwarden-Client-Version", lab.CLIENT_VERSION)
+    r.add_header("User-Agent", f"Bitwarden_Desktop/{lab.CLIENT_VERSION}")
     try:
         with urllib.request.urlopen(r, timeout=30, context=lab._noverify()) as x:
             return x.status, x.read().decode()[:200]
