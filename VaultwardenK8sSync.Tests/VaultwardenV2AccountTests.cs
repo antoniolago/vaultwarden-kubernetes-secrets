@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -34,7 +35,7 @@ public class VaultwardenV2AccountTests
         return document.RootElement.Clone();
     }
 
-    private static VaultwardenService CreateService(JsonElement fixture, HttpMessageHandler handler)
+    private static VaultwardenService CreateService(JsonElement fixture, HttpMessageHandler handler, List<string>? logs = null)
     {
         var config = new VaultwardenSettings
         {
@@ -43,10 +44,27 @@ public class VaultwardenV2AccountTests
             ClientId = "user.00000000-0000-4000-8000-000000000001",
             ClientSecret = "api-secret"
         };
+        var logger = new Mock<ILogger<VaultwardenService>>();
+        if (logs != null)
+        {
+            logger.Setup(l => l.Log(It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(),
+                    It.IsAny<Exception?>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()))
+                .Callback(new InvocationAction(invocation => logs.Add(invocation.Arguments[2].ToString() ?? string.Empty)));
+        }
         var factory = new Mock<IHttpClientFactory>();
         factory.Setup(f => f.CreateClient(It.IsAny<string>())).Returns(new HttpClient(handler));
-        return new VaultwardenService(new Mock<ILogger<VaultwardenService>>().Object, config, factory.Object);
+        return new VaultwardenService(logger.Object, config, factory.Object);
     }
+
+    private static JsonElement WithCipherMutation(JsonElement fixture, string cipherId, Action<JsonObject> mutate)
+    {
+        var array = JsonNode.Parse(fixture.GetProperty("ciphers").GetRawText())!.AsArray();
+        var cipher = array.First(c => c!["id"]!.GetValue<string>() == cipherId)!.AsObject();
+        mutate(cipher);
+        return JsonDocument.Parse(array.ToJsonString()).RootElement.Clone();
+    }
+
+    private const string InvalidBlob = "{\"format_version\":1,\"wrapped_cek\":\"2.AAAA|AAAA|AAAA\",\"envelope\":\"AAAA\"}";
 
     [Fact]
     public void ClientVersion_MeetsV2DesktopMinimum()
@@ -86,6 +104,23 @@ public class VaultwardenV2AccountTests
         Assert.Equal(new byte[] { 1, 2, 3 }, decoded[3L]);
         Assert.Equal("bitwarden", decoded["text"]);
         Assert.Equal(new List<object?> { true, null, 7L }, decoded["list"]);
+    }
+
+    [Fact]
+    public void Cbor_RejectsCollectionLengthsBeyondInput()
+    {
+        // 0x9a/0xba + count 0x05f5e100 (100,000,000) with no elements following.
+        Assert.Throws<FormatException>(() => Cbor.Decode(new byte[] { 0x9a, 0x05, 0xf5, 0xe1, 0x00 }));
+        Assert.Throws<FormatException>(() => Cbor.Decode(new byte[] { 0xba, 0x05, 0xf5, 0xe1, 0x00 }));
+    }
+
+    [Fact]
+    public void Cbor_RejectsExcessiveNesting()
+    {
+        var nested = new byte[101];
+        Array.Fill(nested, (byte)0x81, 0, 100);
+        nested[^1] = 0x00;
+        Assert.Throws<FormatException>(() => Cbor.Decode(nested));
     }
 
     [Fact]
@@ -143,12 +178,63 @@ public class VaultwardenV2AccountTests
     }
 
 
+
+    [Fact]
+    public async Task GetItemsAsync_ThrowsWhenBlobCipherCannotBeDecrypted()
+    {
+        var fixture = LoadFixture();
+        var ciphers = WithCipherMutation(fixture, "c0a0c0a0-0000-4000-8000-000000000002",
+            cipher => cipher["data"] = InvalidBlob);
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture, ciphers));
+
+        Assert.True(await service.AuthenticateAsync());
+        var ex = await Assert.ThrowsAsync<VaultItemDecryptionException>(() => service.GetItemsAsync());
+        Assert.Contains("c0a0c0a0-0000-4000-8000-000000000002", ex.Message);
+    }
+
+    [Fact]
+    public async Task GetItemsAsync_FallsBackToLegacyFieldsWhenBlobIsUnreadable()
+    {
+        var fixture = LoadFixture();
+        var ciphers = WithCipherMutation(fixture, "c0a0c0a0-0000-4000-8000-000000000001",
+            cipher => cipher["data"] = InvalidBlob);
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture, ciphers));
+
+        Assert.True(await service.AuthenticateAsync());
+        var items = await service.GetItemsAsync();
+
+        Assert.Equal(4, items.Count);
+        var orgItem = items.Single(i => i.Id == "c0a0c0a0-0000-4000-8000-000000000001");
+        Assert.Equal("org-v2-secret", orgItem.Name);
+        Assert.Equal("v2-ns", orgItem.Fields!.Single(f => f.Name == "namespaces").Value);
+    }
+
+    [Fact]
+    public async Task GetItemsAsync_DoesNotLogDecryptedFieldValues()
+    {
+        var fixture = LoadFixture();
+        var logs = new List<string>();
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture), logs);
+
+        Assert.True(await service.AuthenticateAsync());
+        await service.GetItemsAsync();
+
+        Assert.Contains(logs, line => line.StartsWith("Parsed field: name='namespaces'"));
+        Assert.DoesNotContain(logs, line => line.Contains("v2-ns"));
+        Assert.DoesNotContain(logs, line => line.Contains("org-token"));
+    }
+
     private sealed class VaultwardenV2Handler : HttpMessageHandler
     {
         private static readonly Version V2DesktopMinimum = new(2026, 10, 2);
         private readonly JsonElement _fixture;
+        private readonly JsonElement _ciphers;
 
-        public VaultwardenV2Handler(JsonElement fixture) => _fixture = fixture;
+        public VaultwardenV2Handler(JsonElement fixture, JsonElement? ciphers = null)
+        {
+            _fixture = fixture;
+            _ciphers = ciphers ?? fixture.GetProperty("ciphers");
+        }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -176,7 +262,7 @@ public class VaultwardenV2AccountTests
                 "/api/accounts/profile" => Task.FromResult(Json(HttpStatusCode.OK, _fixture.GetProperty("profile").GetRawText())),
                 "/api/sync" => Task.FromResult(Json(HttpStatusCode.OK, _fixture.GetProperty("sync").GetRawText())),
                 "/api/ciphers" => Task.FromResult(Json(HttpStatusCode.OK,
-                    JsonSerializer.Serialize(new Dictionary<string, object?> { ["data"] = _fixture.GetProperty("ciphers") }))),
+                    JsonSerializer.Serialize(new Dictionary<string, object?> { ["data"] = _ciphers }))),
                 _ => Task.FromResult(Json(HttpStatusCode.NotFound, "{}"))
             };
         }

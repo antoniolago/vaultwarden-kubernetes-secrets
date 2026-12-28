@@ -9,19 +9,23 @@ namespace VaultwardenK8sSync.Services.Crypto;
 /// </summary>
 internal static class Cbor
 {
+    private const int MaxDepth = 64;
+
     public sealed record Tagged(ulong Tag, object? Value);
 
     public static object? Decode(byte[] data)
     {
         var index = 0;
-        var value = Read(data, ref index);
+        var value = Read(data, ref index, 0);
         if (index != data.Length)
             throw new FormatException("Trailing bytes after CBOR item");
         return value;
     }
 
-    public static object? Read(byte[] data, ref int index)
+    private static object? Read(byte[] data, ref int index, int depth)
     {
+        if (depth > MaxDepth)
+            throw new FormatException("CBOR nesting depth exceeds limit");
         if (index >= data.Length)
             throw new FormatException("Unexpected end of CBOR data");
 
@@ -46,23 +50,25 @@ internal static class Cbor
                 return Encoding.UTF8.GetString(ReadBytes(data, ref index, argument));
             case 4:
             {
-                var list = new List<object?>((int)argument);
-                for (var i = 0; i < (int)argument; i++)
-                    list.Add(Read(data, ref index));
+                var count = ValidateCollectionLength(data, index, argument, 1);
+                var list = new List<object?>(Math.Min(count, 1024));
+                for (var i = 0; i < count; i++)
+                    list.Add(Read(data, ref index, depth + 1));
                 return list;
             }
             case 5:
             {
-                var map = new Dictionary<object, object?>((int)argument);
-                for (var i = 0; i < (int)argument; i++)
+                var count = ValidateCollectionLength(data, index, argument, 2);
+                var map = new Dictionary<object, object?>(Math.Min(count, 1024));
+                for (var i = 0; i < count; i++)
                 {
-                    var key = Read(data, ref index) ?? throw new FormatException("CBOR map key is null");
-                    map[key] = Read(data, ref index);
+                    var key = Read(data, ref index, depth + 1) ?? throw new FormatException("CBOR map key is null");
+                    map[key] = Read(data, ref index, depth + 1);
                 }
                 return map;
             }
             case 6:
-                return new Tagged(argument, Read(data, ref index));
+                return new Tagged(argument, Read(data, ref index, depth + 1));
             case 7:
                 return additional switch
                 {
@@ -155,6 +161,14 @@ internal static class Cbor
             4 => BinaryPrimitives.ReadUInt32BigEndian(span),
             _ => BinaryPrimitives.ReadUInt64BigEndian(span)
         };
+    }
+
+    /// <summary>Rejects counts that cannot fit the remaining input before allocating storage.</summary>
+    private static int ValidateCollectionLength(byte[] data, int index, ulong count, int bytesPerEntry)
+    {
+        if (count > int.MaxValue || count > (ulong)(data.Length - index) / (ulong)bytesPerEntry)
+            throw new FormatException("CBOR collection length exceeds input size");
+        return (int)count;
     }
 
     private static byte[] ReadBytes(byte[] data, ref int index, ulong length)

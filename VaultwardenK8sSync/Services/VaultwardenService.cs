@@ -507,6 +507,10 @@ public class VaultwardenService : IVaultwardenService
                         items.Add(item);
                     }
                 }
+                catch (VaultItemDecryptionException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to parse cipher");
@@ -533,6 +537,10 @@ public class VaultwardenService : IVaultwardenService
             }
 
             return query.ToList();
+        }
+        catch (VaultItemDecryptionException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -610,7 +618,12 @@ public class VaultwardenService : IVaultwardenService
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Item {Id}: failed to decrypt blob cipher: {Message}", item.Id, ex.Message);
+                if (!HasUsableLegacyContent(cipher))
+                {
+                    _logger.LogError(ex, "Item {Id}: failed to decrypt blob cipher and has no legacy fields", item.Id);
+                    throw new VaultItemDecryptionException($"Item {item.Id}: failed to decrypt blob cipher", ex);
+                }
+                _logger.LogWarning("Item {Id}: failed to decrypt blob cipher: {Message}; using legacy fields", item.Id, ex.Message);
             }
         }
 
@@ -697,7 +710,7 @@ public class VaultwardenService : IVaultwardenService
                         if (field.TryGetProperty("type", out var ftProp) || field.TryGetProperty("Type", out ftProp))
                             vwField.Type = ftProp.GetInt32();
 
-                        _logger.LogDebug("Parsed field: name='{Name}', value='{Value}'", vwField.Name, vwField.Value?.Substring(0, Math.Min(20, vwField.Value?.Length ?? 0)));
+                        _logger.LogDebug("Parsed field: name='{Name}', valueLength={ValueLength}", vwField.Name, vwField.Value?.Length ?? 0);
                         item.Fields.Add(vwField);
                     }
                 }
@@ -748,6 +761,25 @@ public class VaultwardenService : IVaultwardenService
 
         return item;
     }
+
+    private static bool HasUsableLegacyContent(JsonElement cipher)
+    {
+        if (((cipher.TryGetProperty("name", out var name) || cipher.TryGetProperty("Name", out name))
+             && name.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(name.GetString())) ||
+            ((cipher.TryGetProperty("notes", out var notes) || cipher.TryGetProperty("Notes", out notes))
+             && notes.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(notes.GetString())) ||
+            ((cipher.TryGetProperty("fields", out var fields) || cipher.TryGetProperty("Fields", out fields))
+             && fields.ValueKind == JsonValueKind.Array && fields.GetArrayLength() > 0))
+        {
+            return true;
+        }
+
+        return IsObjectProperty(cipher, "login", "Login") || IsObjectProperty(cipher, "sshKey", "SshKey");
+    }
+
+    private static bool IsObjectProperty(JsonElement element, string lowerName, string upperName) =>
+        (element.TryGetProperty(lowerName, out var value) || element.TryGetProperty(upperName, out value)) &&
+        value.ValueKind == JsonValueKind.Object;
 
     private SymmetricKey? UnwrapItemKey(string encrypted, SymmetricKey? wrappingKey, string itemId)
     {

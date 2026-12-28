@@ -848,9 +848,9 @@ def main():
             vw, vks = pair
             image = latest_image if vks == latest_vks else vks_image_ref(vks)
             try:
-                return pair, test_version(vw, vks, image), None
+                return pair, image, test_version(vw, vks, image), None
             except Exception as e:  # harness failure, not a product verdict
-                return pair, None, str(e)[:300]
+                return pair, image, None, str(e)[:300]
 
         if args.jobs > 1 and len(pairs) > 1:
             from concurrent.futures import ThreadPoolExecutor
@@ -860,12 +860,12 @@ def main():
             results = [one(pair) for pair in pairs]
 
         fails, errors = [], []
-        for (vw, vks), res, err in results:
+        for (vw, vks), image, res, err in results:
             key = cell_key(vw, vks)
             if err:
                 # Harness failure, not a product verdict: the cell stays pending.
                 state["errors"][key] = {
-                    "version": vw, "vks_version": vks, "vks_image": vks_image_ref(vks),
+                    "version": vw, "vks_version": vks, "vks_image": image,
                     "error": err, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
                 errors.append((vw, vks))
                 print(f"   {vw} × {vks}: harness error: {err}", flush=True)
