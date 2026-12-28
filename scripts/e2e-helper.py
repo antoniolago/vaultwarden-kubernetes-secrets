@@ -12,6 +12,9 @@ from cryptography.hazmat.backends import default_backend
 
 # ── Crypto helpers ─────────────────────────────────────────────────────────
 
+CLIENT_VERSION = "2026.11.0"
+
+
 def pbkdf2_sha256(password, salt, iterations, dklen=32):
     return hashlib.pbkdf2_hmac('sha256', password, salt, iterations, dklen)
 
@@ -62,7 +65,7 @@ def compute_auth_hash(password, email, iterations=600000):
 # ── API Helpers ────────────────────────────────────────────────────────────
 
 def api_post(url, data=None, token=None, headers_extra=None):
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "Bitwarden-Client-Version": CLIENT_VERSION}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if headers_extra:
@@ -76,7 +79,7 @@ def api_post(url, data=None, token=None, headers_extra=None):
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode()[:300]}") from e
 
 def api_get(url, token=None):
-    headers = {}
+    headers = {"Bitwarden-Client-Version": CLIENT_VERSION}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
@@ -181,7 +184,8 @@ def login_get_session(server, email, password_hash, device_id="e2e-device"):
         "devicePushToken": "",
     }).encode()
     req = urllib.request.Request(url, data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded"})
+        headers={"Content-Type": "application/x-www-form-urlencoded",
+                 "Bitwarden-Client-Version": CLIENT_VERSION})
     try:
         with urllib.request.urlopen(req) as resp:
             return json.loads(resp.read().decode())["access_token"]
@@ -372,6 +376,7 @@ def main():
         req = urllib.request.Request(url, data=body, method="PUT", headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {session}",
+            "Bitwarden-Client-Version": CLIENT_VERSION,
         })
         with urllib.request.urlopen(req) as resp:
             result = json.loads(resp.read().decode())

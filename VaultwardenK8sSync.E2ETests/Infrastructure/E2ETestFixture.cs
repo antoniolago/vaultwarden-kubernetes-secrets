@@ -253,7 +253,9 @@ nodes:
         {
             ServerCertificateCustomValidationCallback = (_, _, _, _) => true
         };
-        return new HttpClient(handler);
+        var client = new HttpClient(handler);
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Bitwarden-Client-Version", "2026.11.0");
+        return client;
     }
     
     private async Task SetupTestUser()

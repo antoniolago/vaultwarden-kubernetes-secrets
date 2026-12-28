@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using VaultwardenK8sSync.Models;
 using VaultwardenK8sSync.Services;
+using VaultwardenK8sSync.Services.Crypto;
 using Xunit;
 
 namespace VaultwardenK8sSync.Tests;
@@ -70,8 +71,8 @@ public class PerItemCipherKeyTests
 
         orgKey = RandomKey();
         var orgKeysField = typeof(VaultwardenService).GetField("_orgKeys", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var orgKeys = (Dictionary<string, (byte[] encKey, byte[] macKey)>)orgKeysField.GetValue(service)!;
-        orgKeys[OrgId] = (orgKey[..32], orgKey[32..64]);
+        var orgKeys = (Dictionary<string, SymmetricKey>)orgKeysField.GetValue(service)!;
+        orgKeys[OrgId] = SymmetricKey.FromLegacyKey(orgKey);
 
         return service;
     }

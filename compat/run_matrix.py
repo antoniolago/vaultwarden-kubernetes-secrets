@@ -58,6 +58,9 @@ MASTER_PW = "CompatLab2026!Key#42"
 LAB_EMAIL_DOMAIN = "lag0.local"
 LAB_LOCALE = "pt-BR"  # pinned so the web vault UI labels are stable
 TARGET_NAMESPACE_PREFIX = "compat-ns"  # per-version namespace: keeps parallel runs isolated
+# Vaultwarden 1.38 rejects logins that advertise a client older than 2026.10.1 (2026.10.2 for
+# desktop device types), so every harness request must announce a current client.
+CLIENT_VERSION = "2026.11.0"
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -97,9 +100,17 @@ def cell_key(vw_version, vks_version):
 
 
 def image_version(image):
-    """Tag of an image reference (`ghcr.io/x/y:2.2.1` → `2.2.1`)."""
+    """Cell label for an image reference.
+
+    The repository's own release refs keep the tag (`ghcr.io/x/y:2.2.1` -> `2.2.1`), as do
+    non-release tags (`pr-...`). A different image that reuses a semver tag (local build,
+    third-party registry) gets `pin-<tag>` so it never shares a cached cell with the release.
+    """
     leaf = image.rsplit("/", 1)[-1]
-    return leaf.split(":", 1)[1] if ":" in leaf else leaf
+    tag = leaf.split(":", 1)[1] if ":" in leaf else leaf
+    if image == vks_image_ref(tag) or not re.fullmatch(r"\d+\.\d+\.\d+", tag):
+        return tag
+    return f"pin-{tag}"
 
 
 def vks_image_ref(version):
@@ -512,8 +523,8 @@ def _req(url, data=None, headers=None, form=True):
     if data is not None:
         body = urllib.parse.urlencode(data).encode() if form else json.dumps(data).encode()
     r = urllib.request.Request(url, data=body, method="POST" if body else "GET")
-    r.add_header("Bitwarden-Client-Version", "2024.12.0")
-    r.add_header("User-Agent", "Bitwarden_Desktop/2026.7.0")
+    r.add_header("Bitwarden-Client-Version", CLIENT_VERSION)
+    r.add_header("User-Agent", f"Bitwarden_Desktop/{CLIENT_VERSION}")
     if body:
         r.add_header("Content-Type",
                      "application/x-www-form-urlencoded" if form else "application/json")
@@ -843,10 +854,11 @@ def main():
 
         def one(pair):
             vw, vks = pair
+            image = latest_image if vks == latest_vks else vks_image_ref(vks)
             try:
-                return pair, test_version(vw, vks), None
+                return pair, image, test_version(vw, vks, image), None
             except Exception as e:  # harness failure, not a product verdict
-                return pair, None, str(e)[:300]
+                return pair, image, None, str(e)[:300]
 
         if args.jobs > 1 and len(pairs) > 1:
             from concurrent.futures import ThreadPoolExecutor
@@ -856,12 +868,12 @@ def main():
             results = [one(pair) for pair in pairs]
 
         fails, errors = [], []
-        for (vw, vks), res, err in results:
+        for (vw, vks), image, res, err in results:
             key = cell_key(vw, vks)
             if err:
                 # Harness failure, not a product verdict: the cell stays pending.
                 state["errors"][key] = {
-                    "version": vw, "vks_version": vks, "vks_image": vks_image_ref(vks),
+                    "version": vw, "vks_version": vks, "vks_image": image,
                     "error": err, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
                 errors.append((vw, vks))
                 print(f"   {vw} × {vks}: harness error: {err}", flush=True)
