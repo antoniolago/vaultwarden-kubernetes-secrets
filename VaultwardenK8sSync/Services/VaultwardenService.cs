@@ -499,13 +499,14 @@ public class VaultwardenService : IVaultwardenService
 
             foreach (var cipher in ciphersArray.EnumerateArray())
             {
+                if (!IsCipherInScope(cipher))
+                    continue;
+
                 try
                 {
                     var item = ParseAndDecryptCipher(cipher);
-                    if (item != null && item.DeletedDate == null)
-                    {
+                    if (item != null)
                         items.Add(item);
-                    }
                 }
                 catch (VaultItemDecryptionException)
                 {
@@ -517,26 +518,7 @@ public class VaultwardenService : IVaultwardenService
                 }
             }
 
-            // Apply filters
-            var query = items.AsEnumerable();
-
-            if (!string.IsNullOrWhiteSpace(_config.OrganizationId))
-            {
-                query = query.Where(i => string.Equals(i.OrganizationId, _config.OrganizationId, StringComparison.OrdinalIgnoreCase));
-            }
-
-            if (!string.IsNullOrWhiteSpace(_config.FolderId))
-            {
-                query = query.Where(i => string.Equals(i.FolderId, _config.FolderId, StringComparison.OrdinalIgnoreCase));
-            }
-
-            if (!string.IsNullOrWhiteSpace(_config.CollectionId))
-            {
-                query = query.Where(i => i.CollectionIds != null && 
-                    i.CollectionIds.Contains(_config.CollectionId, StringComparer.OrdinalIgnoreCase));
-            }
-
-            return query.ToList();
+            return items;
         }
         catch (VaultItemDecryptionException)
         {
@@ -547,6 +529,48 @@ public class VaultwardenService : IVaultwardenService
             _logger.LogError(ex, "Failed to retrieve items from Vaultwarden");
             return new List<VaultwardenItem>();
         }
+    }
+
+    /// <summary>
+    /// Deleted and out-of-scope ciphers are filtered on their metadata before decryption so an
+    /// unreadable cipher that would never be synced cannot abort the fetch.
+    /// </summary>
+    private bool IsCipherInScope(JsonElement cipher)
+    {
+        if ((cipher.TryGetProperty("deletedDate", out var deletedDate) || cipher.TryGetProperty("DeletedDate", out deletedDate))
+            && deletedDate.ValueKind != JsonValueKind.Null)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(_config.OrganizationId))
+        {
+            var orgId = GetStringProperty(cipher, "organizationId", "OrganizationId");
+            if (!string.Equals(orgId, _config.OrganizationId, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.FolderId))
+        {
+            var folderId = GetStringProperty(cipher, "folderId", "FolderId");
+            if (!string.Equals(folderId, _config.FolderId, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_config.CollectionId))
+        {
+            if (!(cipher.TryGetProperty("collectionIds", out var collectionIds) || cipher.TryGetProperty("CollectionIds", out collectionIds)) ||
+                collectionIds.ValueKind != JsonValueKind.Array ||
+                !collectionIds.EnumerateArray().Any(c => string.Equals(c.GetString(), _config.CollectionId, StringComparison.OrdinalIgnoreCase)))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static string? GetStringProperty(JsonElement element, string lowerName, string upperName)
+    {
+        if (!element.TryGetProperty(lowerName, out var value) && !element.TryGetProperty(upperName, out value))
+            return null;
+        return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
 
     private VaultwardenItem? ParseAndDecryptCipher(JsonElement cipher)
@@ -606,6 +630,7 @@ public class VaultwardenService : IVaultwardenService
 
         // V2 accounts seal personal items into cipher.data; organization items stay field-encrypted.
         var blobDecrypted = false;
+        Exception? blobFailure = null;
         if ((cipher.TryGetProperty("data", out var dataProp) || cipher.TryGetProperty("Data", out dataProp))
             && dataProp.ValueKind == JsonValueKind.String
             && dataProp.GetString() is { Length: > 0 } blobJson
@@ -618,102 +643,119 @@ public class VaultwardenService : IVaultwardenService
             }
             catch (Exception ex)
             {
-                if (!HasUsableLegacyContent(cipher))
-                {
-                    _logger.LogError(ex, "Item {Id}: failed to decrypt blob cipher and has no legacy fields", item.Id);
-                    throw new VaultItemDecryptionException($"Item {item.Id}: failed to decrypt blob cipher", ex);
-                }
-                _logger.LogWarning("Item {Id}: failed to decrypt blob cipher: {Message}; using legacy fields", item.Id, ex.Message);
+                blobFailure = ex;
+                _logger.LogWarning("Item {Id}: failed to decrypt blob cipher: {Message}", item.Id, ex.Message);
             }
         }
 
         if (!blobDecrypted)
         {
-            if (cipher.TryGetProperty("name", out var nameProp) || cipher.TryGetProperty("Name", out nameProp))
-                item.Name = DecryptString(nameProp.GetString(), contentKey) ?? string.Empty;
-
-            // Decrypt notes
-            if (cipher.TryGetProperty("notes", out var notesProp) || cipher.TryGetProperty("Notes", out notesProp))
-                item.Notes = (notesProp.ValueKind != JsonValueKind.Null ? DecryptString(notesProp.GetString(), contentKey) : null) ?? string.Empty;
-
-            // Parse login data (type 1)
-            if (item.Type == 1)
+            var legacyDecryptFailed = false;
+            try
             {
-                if (cipher.TryGetProperty("login", out var loginProp) || cipher.TryGetProperty("Login", out loginProp))
+                if (cipher.TryGetProperty("name", out var nameProp) || cipher.TryGetProperty("Name", out nameProp))
+                    item.Name = DecryptString(nameProp.GetString(), contentKey, ref legacyDecryptFailed) ?? string.Empty;
+
+                // Decrypt notes
+                if (cipher.TryGetProperty("notes", out var notesProp) || cipher.TryGetProperty("Notes", out notesProp))
+                    item.Notes = (notesProp.ValueKind != JsonValueKind.Null ? DecryptString(notesProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+
+                // Parse login data (type 1)
+                if (item.Type == 1)
                 {
-                    item.Login = new LoginInfo();
-
-                    if (loginProp.TryGetProperty("username", out var userProp) || loginProp.TryGetProperty("Username", out userProp))
-                        item.Login.Username = (userProp.ValueKind != JsonValueKind.Null ? DecryptString(userProp.GetString(), contentKey) : null) ?? string.Empty;
-
-                    if (loginProp.TryGetProperty("password", out var passProp) || loginProp.TryGetProperty("Password", out passProp))
-                        item.Login.Password = (passProp.ValueKind != JsonValueKind.Null ? DecryptString(passProp.GetString(), contentKey) : null) ?? string.Empty;
-
-                    if (loginProp.TryGetProperty("totp", out var totpProp) || loginProp.TryGetProperty("Totp", out totpProp))
-                        item.Login.Totp = totpProp.ValueKind != JsonValueKind.Null ? DecryptString(totpProp.GetString(), contentKey) : null;
-
-                    // Parse URIs
-                    if (loginProp.TryGetProperty("uris", out var urisProp) || loginProp.TryGetProperty("Uris", out urisProp))
+                    if ((cipher.TryGetProperty("login", out var loginProp) || cipher.TryGetProperty("Login", out loginProp))
+                        && loginProp.ValueKind == JsonValueKind.Object)
                     {
-                        if (urisProp.ValueKind == JsonValueKind.Array)
+                        item.Login = new LoginInfo();
+
+                        if (loginProp.TryGetProperty("username", out var userProp) || loginProp.TryGetProperty("Username", out userProp))
+                            item.Login.Username = (userProp.ValueKind != JsonValueKind.Null ? DecryptString(userProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+
+                        if (loginProp.TryGetProperty("password", out var passProp) || loginProp.TryGetProperty("Password", out passProp))
+                            item.Login.Password = (passProp.ValueKind != JsonValueKind.Null ? DecryptString(passProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+
+                        if (loginProp.TryGetProperty("totp", out var totpProp) || loginProp.TryGetProperty("Totp", out totpProp))
+                            item.Login.Totp = totpProp.ValueKind != JsonValueKind.Null ? DecryptString(totpProp.GetString(), contentKey, ref legacyDecryptFailed) : null;
+
+                        // Parse URIs
+                        if (loginProp.TryGetProperty("uris", out var urisProp) || loginProp.TryGetProperty("Uris", out urisProp))
                         {
-                            item.Login.Uris = new List<UriInfo>();
-                            foreach (var uri in urisProp.EnumerateArray())
+                            if (urisProp.ValueKind == JsonValueKind.Array)
                             {
-                                if (uri.TryGetProperty("uri", out var uriVal) || uri.TryGetProperty("Uri", out uriVal))
+                                item.Login.Uris = new List<UriInfo>();
+                                foreach (var uri in urisProp.EnumerateArray())
                                 {
-                                    var decryptedUri = DecryptString(uriVal.GetString(), contentKey);
-                                    if (!string.IsNullOrEmpty(decryptedUri))
+                                    if (uri.TryGetProperty("uri", out var uriVal) || uri.TryGetProperty("Uri", out uriVal))
                                     {
-                                        item.Login.Uris.Add(new UriInfo { Uri = decryptedUri });
+                                        var decryptedUri = DecryptString(uriVal.GetString(), contentKey, ref legacyDecryptFailed);
+                                        if (!string.IsNullOrEmpty(decryptedUri))
+                                        {
+                                            item.Login.Uris.Add(new UriInfo { Uri = decryptedUri });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // Parse SSH key data (type 5)
-            if (item.Type == 5)
-            {
-                if (cipher.TryGetProperty("sshKey", out var sshKeyProp) || cipher.TryGetProperty("SshKey", out sshKeyProp))
+                // Parse SSH key data (type 5)
+                if (item.Type == 5)
                 {
-                    item.SshKey = new SshKeyInfo();
-                    if (sshKeyProp.TryGetProperty("privateKey", out var privateKeyProp) || sshKeyProp.TryGetProperty("PrivateKey", out privateKeyProp))
-                        item.SshKey.PrivateKey = (privateKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(privateKeyProp.GetString(), contentKey) : null) ?? string.Empty;
-                    if (sshKeyProp.TryGetProperty("publicKey", out var publicKeyProp) || sshKeyProp.TryGetProperty("PublicKey", out publicKeyProp))
-                        item.SshKey.PublicKey = (publicKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(publicKeyProp.GetString(), contentKey) : null) ?? string.Empty;
-                    if (sshKeyProp.TryGetProperty("keyFingerprint", out var keyFingerprintProp) || sshKeyProp.TryGetProperty("KeyFingerprint", out keyFingerprintProp))
-                        item.SshKey.Fingerprint = (keyFingerprintProp.ValueKind != JsonValueKind.Null ? DecryptString(keyFingerprintProp.GetString(), contentKey) : null) ?? string.Empty;
-                }
-            }
-
-            // Parse fields
-            if (cipher.TryGetProperty("fields", out var fieldsProp) || cipher.TryGetProperty("Fields", out fieldsProp))
-            {
-                if (fieldsProp.ValueKind == JsonValueKind.Array)
-                {
-                    var fieldCount = fieldsProp.GetArrayLength();
-                    _logger.LogDebug("Item {Name} has {FieldCount} fields", item.Name, fieldCount);
-                    item.Fields = new List<FieldInfo>();
-                    foreach (var field in fieldsProp.EnumerateArray())
+                    if ((cipher.TryGetProperty("sshKey", out var sshKeyProp) || cipher.TryGetProperty("SshKey", out sshKeyProp))
+                        && sshKeyProp.ValueKind == JsonValueKind.Object)
                     {
-                        var vwField = new FieldInfo();
-
-                        if (field.TryGetProperty("name", out var fnProp) || field.TryGetProperty("Name", out fnProp))
-                            vwField.Name = (fnProp.ValueKind != JsonValueKind.Null ? DecryptString(fnProp.GetString(), contentKey) : null) ?? string.Empty;
-
-                        if (field.TryGetProperty("value", out var fvProp) || field.TryGetProperty("Value", out fvProp))
-                            vwField.Value = (fvProp.ValueKind != JsonValueKind.Null ? DecryptString(fvProp.GetString(), contentKey) : null) ?? string.Empty;
-
-                        if (field.TryGetProperty("type", out var ftProp) || field.TryGetProperty("Type", out ftProp))
-                            vwField.Type = ftProp.GetInt32();
-
-                        _logger.LogDebug("Parsed field: name='{Name}', valueLength={ValueLength}", vwField.Name, vwField.Value?.Length ?? 0);
-                        item.Fields.Add(vwField);
+                        item.SshKey = new SshKeyInfo();
+                        if (sshKeyProp.TryGetProperty("privateKey", out var privateKeyProp) || sshKeyProp.TryGetProperty("PrivateKey", out privateKeyProp))
+                            item.SshKey.PrivateKey = (privateKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(privateKeyProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+                        if (sshKeyProp.TryGetProperty("publicKey", out var publicKeyProp) || sshKeyProp.TryGetProperty("PublicKey", out publicKeyProp))
+                            item.SshKey.PublicKey = (publicKeyProp.ValueKind != JsonValueKind.Null ? DecryptString(publicKeyProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+                        if (sshKeyProp.TryGetProperty("keyFingerprint", out var keyFingerprintProp) || sshKeyProp.TryGetProperty("KeyFingerprint", out keyFingerprintProp))
+                            item.SshKey.Fingerprint = (keyFingerprintProp.ValueKind != JsonValueKind.Null ? DecryptString(keyFingerprintProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
                     }
                 }
+
+                // Parse fields
+                if (cipher.TryGetProperty("fields", out var fieldsProp) || cipher.TryGetProperty("Fields", out fieldsProp))
+                {
+                    if (fieldsProp.ValueKind == JsonValueKind.Array)
+                    {
+                        var fieldCount = fieldsProp.GetArrayLength();
+                        _logger.LogDebug("Item {Name} has {FieldCount} fields", item.Name, fieldCount);
+                        item.Fields = new List<FieldInfo>();
+                        foreach (var field in fieldsProp.EnumerateArray())
+                        {
+                            var vwField = new FieldInfo();
+
+                            if (field.TryGetProperty("name", out var fnProp) || field.TryGetProperty("Name", out fnProp))
+                                vwField.Name = (fnProp.ValueKind != JsonValueKind.Null ? DecryptString(fnProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+
+                            if (field.TryGetProperty("value", out var fvProp) || field.TryGetProperty("Value", out fvProp))
+                                vwField.Value = (fvProp.ValueKind != JsonValueKind.Null ? DecryptString(fvProp.GetString(), contentKey, ref legacyDecryptFailed) : null) ?? string.Empty;
+
+                            if (field.TryGetProperty("type", out var ftProp) || field.TryGetProperty("Type", out ftProp))
+                                vwField.Type = ftProp.GetInt32();
+
+                            _logger.LogDebug("Parsed field: name='{Name}', valueLength={ValueLength}", vwField.Name, vwField.Value?.Length ?? 0);
+                            item.Fields.Add(vwField);
+                        }
+                    }
+                }
+            }
+            catch (VaultItemDecryptionException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (blobFailure != null)
+            {
+                _logger.LogError(ex, "Item {Id}: failed to parse legacy fields after blob failure", item.Id);
+                throw new VaultItemDecryptionException($"Item {item.Id}: failed to decrypt blob cipher", blobFailure);
+            }
+
+            if (blobFailure != null && (legacyDecryptFailed || !HasUsableParsedContent(item)))
+            {
+                _logger.LogError(blobFailure, "Item {Id}: failed to decrypt blob cipher and no usable legacy content decrypted", item.Id);
+                throw new VaultItemDecryptionException($"Item {item.Id}: failed to decrypt blob cipher", blobFailure);
             }
         }
 
@@ -762,24 +804,16 @@ public class VaultwardenService : IVaultwardenService
         return item;
     }
 
-    private static bool HasUsableLegacyContent(JsonElement cipher)
-    {
-        if (((cipher.TryGetProperty("name", out var name) || cipher.TryGetProperty("Name", out name))
-             && name.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(name.GetString())) ||
-            ((cipher.TryGetProperty("notes", out var notes) || cipher.TryGetProperty("Notes", out notes))
-             && notes.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(notes.GetString())) ||
-            ((cipher.TryGetProperty("fields", out var fields) || cipher.TryGetProperty("Fields", out fields))
-             && fields.ValueKind == JsonValueKind.Array && fields.GetArrayLength() > 0))
-        {
-            return true;
-        }
-
-        return IsObjectProperty(cipher, "login", "Login") || IsObjectProperty(cipher, "sshKey", "SshKey");
-    }
-
-    private static bool IsObjectProperty(JsonElement element, string lowerName, string upperName) =>
-        (element.TryGetProperty(lowerName, out var value) || element.TryGetProperty(upperName, out value)) &&
-        value.ValueKind == JsonValueKind.Object;
+    private static bool HasUsableParsedContent(VaultwardenItem item) =>
+        !string.IsNullOrEmpty(item.Name) ||
+        !string.IsNullOrEmpty(item.Notes) ||
+        (item.Fields?.Any(f => !string.IsNullOrEmpty(f.Name) || !string.IsNullOrEmpty(f.Value)) ?? false) ||
+        (item.Login != null &&
+         (!string.IsNullOrEmpty(item.Login.Username) || !string.IsNullOrEmpty(item.Login.Password) ||
+          !string.IsNullOrEmpty(item.Login.Totp) || (item.Login.Uris?.Count ?? 0) > 0)) ||
+        (item.SshKey != null &&
+         (!string.IsNullOrEmpty(item.SshKey.PrivateKey) || !string.IsNullOrEmpty(item.SshKey.PublicKey) ||
+          !string.IsNullOrEmpty(item.SshKey.Fingerprint)));
 
     private SymmetricKey? UnwrapItemKey(string encrypted, SymmetricKey? wrappingKey, string itemId)
     {
@@ -1205,6 +1239,12 @@ public class VaultwardenService : IVaultwardenService
 
     private string? DecryptString(string? encrypted, SymmetricKey? key)
     {
+        var failed = false;
+        return DecryptString(encrypted, key, ref failed);
+    }
+
+    private string? DecryptString(string? encrypted, SymmetricKey? key, ref bool failed)
+    {
         if (string.IsNullOrEmpty(encrypted) || key == null)
         {
             return null;
@@ -1223,6 +1263,7 @@ public class VaultwardenService : IVaultwardenService
         }
         catch (Exception ex)
         {
+            failed = true;
             _logger.LogWarning("DecryptString failed: {Error} (prefix: {Prefix})",
                 ex.Message, encrypted[..Math.Min(20, encrypted.Length)]);
             return null;

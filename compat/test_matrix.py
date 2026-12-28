@@ -104,5 +104,17 @@ class ReportTest(unittest.TestCase):
         self.assertIn("(atual)", html)     # 1.37.5 rides the newest release
 
 
+
+class ImageVersionTest(unittest.TestCase):
+    def test_release_reference_keeps_the_tag(self):
+        self.assertEqual(rm.image_version(rm.vks_image_ref("2.2.1")), "2.2.1")
+
+    def test_pinned_image_is_kept_apart_from_release_cells(self):
+        pinned = rm.image_version("localhost/vks:2.2.1")
+        release = rm.image_version(rm.vks_image_ref("2.2.1"))
+        self.assertEqual(pinned, "pin-2.2.1")
+        self.assertNotEqual(pinned, release)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

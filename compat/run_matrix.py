@@ -100,9 +100,17 @@ def cell_key(vw_version, vks_version):
 
 
 def image_version(image):
-    """Tag of an image reference (`ghcr.io/x/y:2.2.1` → `2.2.1`)."""
+    """Cell label for an image reference.
+
+    The repository's own release refs keep the tag (`ghcr.io/x/y:2.2.1` -> `2.2.1`), as do
+    non-release tags (`pr-...`). A different image that reuses a semver tag (local build,
+    third-party registry) gets `pin-<tag>` so it never shares a cached cell with the release.
+    """
     leaf = image.rsplit("/", 1)[-1]
-    return leaf.split(":", 1)[1] if ":" in leaf else leaf
+    tag = leaf.split(":", 1)[1] if ":" in leaf else leaf
+    if image == vks_image_ref(tag) or not re.fullmatch(r"\d+\.\d+\.\d+", tag):
+        return tag
+    return f"pin-{tag}"
 
 
 def vks_image_ref(version):

@@ -35,7 +35,8 @@ public class VaultwardenV2AccountTests
         return document.RootElement.Clone();
     }
 
-    private static VaultwardenService CreateService(JsonElement fixture, HttpMessageHandler handler, List<string>? logs = null)
+    private static VaultwardenService CreateService(JsonElement fixture, HttpMessageHandler handler,
+        List<string>? logs = null, Action<VaultwardenSettings>? configure = null)
     {
         var config = new VaultwardenSettings
         {
@@ -44,6 +45,7 @@ public class VaultwardenV2AccountTests
             ClientId = "user.00000000-0000-4000-8000-000000000001",
             ClientSecret = "api-secret"
         };
+        configure?.Invoke(config);
         var logger = new Mock<ILogger<VaultwardenService>>();
         if (logs != null)
         {
@@ -222,6 +224,71 @@ public class VaultwardenV2AccountTests
         Assert.Contains(logs, line => line.StartsWith("Parsed field: name='namespaces'"));
         Assert.DoesNotContain(logs, line => line.Contains("v2-ns"));
         Assert.DoesNotContain(logs, line => line.Contains("org-token"));
+    }
+
+
+    [Fact]
+    public async Task GetItemsAsync_ThrowsWhenBlobFailsAndLegacyContentIsEmpty()
+    {
+        var fixture = LoadFixture();
+        var ciphers = WithCipherMutation(fixture, "c0a0c0a0-0000-4000-8000-000000000002", cipher =>
+        {
+            cipher["data"] = InvalidBlob;
+            cipher["login"] = JsonNode.Parse("{}");
+        });
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture, ciphers));
+
+        Assert.True(await service.AuthenticateAsync());
+        await Assert.ThrowsAsync<VaultItemDecryptionException>(() => service.GetItemsAsync());
+    }
+
+    [Fact]
+    public async Task GetItemsAsync_ThrowsWhenBlobFailsAndLegacyValueDoesNotDecrypt()
+    {
+        var fixture = LoadFixture();
+        var ciphers = WithCipherMutation(fixture, "c0a0c0a0-0000-4000-8000-000000000001", cipher =>
+        {
+            cipher["data"] = InvalidBlob;
+            cipher["fields"]![2]!["value"] = "2.AAAA|AAAA|AAAA";
+        });
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture, ciphers));
+
+        Assert.True(await service.AuthenticateAsync());
+        await Assert.ThrowsAsync<VaultItemDecryptionException>(() => service.GetItemsAsync());
+    }
+
+    [Fact]
+    public async Task GetItemsAsync_SkipsDeletedCipherBeforeDecryption()
+    {
+        var fixture = LoadFixture();
+        var ciphers = WithCipherMutation(fixture, "c0a0c0a0-0000-4000-8000-000000000002", cipher =>
+        {
+            cipher["data"] = InvalidBlob;
+            cipher["deletedDate"] = "2026-01-01T00:00:00Z";
+        });
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture, ciphers));
+
+        Assert.True(await service.AuthenticateAsync());
+        var items = await service.GetItemsAsync();
+
+        Assert.Equal(3, items.Count);
+        Assert.DoesNotContain(items, i => i.Id == "c0a0c0a0-0000-4000-8000-000000000002");
+    }
+
+    [Fact]
+    public async Task GetItemsAsync_SkipsOutOfScopeCipherBeforeDecryption()
+    {
+        var fixture = LoadFixture();
+        var ciphers = WithCipherMutation(fixture, "c0a0c0a0-0000-4000-8000-000000000002",
+            cipher => cipher["data"] = InvalidBlob);
+        var service = CreateService(fixture, new VaultwardenV2Handler(fixture, ciphers),
+            configure: settings => settings.OrganizationId = "9a0f0b1c-2d3e-4f50-8a61-72738495a6b7");
+
+        Assert.True(await service.AuthenticateAsync());
+        var items = await service.GetItemsAsync();
+
+        var orgItem = Assert.Single(items);
+        Assert.Equal("c0a0c0a0-0000-4000-8000-000000000001", orgItem.Id);
     }
 
     private sealed class VaultwardenV2Handler : HttpMessageHandler
